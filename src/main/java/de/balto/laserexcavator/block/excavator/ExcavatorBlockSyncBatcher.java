@@ -22,7 +22,6 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 
-/** Batches removed blocks to update the player (reduces network traffic and improves performance. */
 public final class ExcavatorBlockSyncBatcher {
     private static final int NEAR_DELAY_TICKS = 5;
     private static final int MID_DELAY_TICKS = 10;
@@ -45,7 +44,10 @@ public final class ExcavatorBlockSyncBatcher {
 
     private ExcavatorBlockSyncBatcher() {}
 
-    public static void queueRemoval(ServerLevel level, BlockPos pos) {
+    /** Bit 12: this removal originated from a row-sweep (LAYERS) excavator. */
+    private static final int ROW_SWEEP_FLAG = 0x1000;
+
+    public static void queueRemoval(ServerLevel level, BlockPos pos, boolean rowSweep) {
         if (LaserExcavatorConfig.suppressBlockUpdateNetworkPayloads()) {
             return;
         }
@@ -59,7 +61,8 @@ public final class ExcavatorBlockSyncBatcher {
             pendingLevel.sections.put(sectionKey, pending);
             pendingLevel.schedule(pending, gameTime + NEAR_DELAY_TICKS - 1L);
         }
-        pending.add(SectionPos.sectionRelativePos(pos));
+        short packed = SectionPos.sectionRelativePos(pos);
+        pending.add(rowSweep ? (short) (packed | ROW_SWEEP_FLAG) : packed);
         pending.lastQueuedGameTime = gameTime;
 
         if (pending.delayTicks == MID_DELAY_TICKS && pending.size >= QUIET_FLUSH_MIN_BATCH) {
@@ -216,7 +219,7 @@ public final class ExcavatorBlockSyncBatcher {
             if (!section.hasOnlyAir()) {
                 int validCount = 0;
                 for (int i = 0; i < count; i++) {
-                    short packed = localPositions[i];
+                    short packed = (short) (localPositions[i] & 0x0FFF);
                     if (section.getBlockState(
                             SectionPos.sectionRelativeX(packed),
                             SectionPos.sectionRelativeY(packed),

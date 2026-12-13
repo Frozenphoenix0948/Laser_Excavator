@@ -5,6 +5,7 @@ import de.balto.laserexcavator.block.renderer.ExcavatorTransportStressHarness;
 import de.balto.laserexcavator.block.renderer.ExcavatorTransportStressHarness.ComponentKind;
 import de.balto.laserexcavator.block.renderer.ExcavatorTransportStressHarness.LodTier;
 import de.balto.laserexcavator.config.LaserExcavatorConfig;
+import de.balto.laserexcavator.config.LaserExcavatorClientConfig;
 import net.minecraft.commands.Commands;
 import net.minecraft.network.chat.Component;
 import net.neoforged.neoforge.client.event.RegisterClientCommandsEvent;
@@ -129,6 +130,11 @@ public final class ExcavatorTransportStressCommands {
                 () -> Component.literal("Status: " + (ExcavatorTransportStressHarness.isRunning() ? "RUNNING" : "STOPPED")
                         + " | tier=" + ExcavatorTransportStressHarness.lodTier().name()
                         + " | component=" + ExcavatorTransportStressHarness.componentKind().name()),
+                false
+        );
+        source.sendSuccess(
+                () -> Component.literal("Renderer: " + LaserExcavatorClientConfig.activeRenderBackend()
+                        + (LaserExcavatorClientConfig.isGpuBackend() ? " (GPU shader LOD; tier override applies only to Legacy)" : " (Legacy forced tier supported)")),
                 false
         );
         source.sendSuccess(

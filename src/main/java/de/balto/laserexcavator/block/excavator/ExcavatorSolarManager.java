@@ -11,7 +11,6 @@ import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.neoforged.neoforge.common.Tags;
 
-/** This class handles solar generation and periodic sky/daylight checks. */
 public final class ExcavatorSolarManager {
     public static final int STATUS_NONE = 0;
     public static final int STATUS_ACTIVE = 1;

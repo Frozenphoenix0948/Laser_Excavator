@@ -24,13 +24,6 @@ import java.util.Set;
 
 import static de.balto.laserexcavator.block.excavator.ExcavatorUpgradeManager.isFluidBlock;
 
-/**
- * The new Target Scanner/Selection:
- * Contains all the code previously distributed across the Entity and also contains a new palette system for 100% cooldown
- * filters that allows them to skip blocks much faster reducing server time. This is done by reading the chuck data of the column
- * and checking in the chunk palette whether there is any non filtered block if not then it immediately skips the whole 16 block column.
- */
-
 final class ExcavatorTargetScanner {
     private static final byte UNKNOWN = 0;
     private static final byte AIR = 1;

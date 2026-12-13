@@ -23,7 +23,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-/** Here, I inspect loot tables to much better cache what each block should drop. */
 final class ExcavatorLootTableInspector {
     private static final double EPSILON = 1.0e-9;
 

@@ -4,7 +4,7 @@ import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.network.codec.ByteBufCodecs;
 import net.minecraft.network.codec.StreamCodec;
 
-/** One section's removals; positions are packed 12-bit section-local coordinates. */
+/** Section-local position uses bits 0–11; bit 12 marks LAYERS mining. Entries remain two bytes. */
 public record ExcavatorSectionBlockUpdatePayload(
         int sectionX,
         int sectionY,
@@ -59,5 +59,4 @@ public record ExcavatorSectionBlockUpdatePayload(
             throw new IllegalArgumentException("Invalid excavator section update positions");
         }
     }
-
 }

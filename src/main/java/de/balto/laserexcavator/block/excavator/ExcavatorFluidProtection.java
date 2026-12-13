@@ -10,9 +10,6 @@ import java.util.ArrayList;
 import java.util.Map;
 import java.util.WeakHashMap;
 
-/**
- * This update blocks fluids from being updated in the excavation area.
- */
 public final class ExcavatorFluidProtection {
     private static final Map<ServerLevel, Index> BY_LEVEL = new WeakHashMap<>();
 

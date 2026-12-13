@@ -83,6 +83,8 @@ public final class ModItems {
     public static final DeferredItem<ExcavatorUpgradeItem> ENERGY_EFFICIENCY_UPGRADE_TIER_4 = upgrade("energy_efficiency_upgrade_tier_4", ExcavatorUpgradeType.ENERGY_EFFICIENCY, 4, 5);
     public static final DeferredItem<ExcavatorUpgradeItem> ENERGY_EFFICIENCY_UPGRADE_TIER_5 = upgrade("energy_efficiency_upgrade_tier_5", ExcavatorUpgradeType.ENERGY_EFFICIENCY, 5, 5);
 
+    public static final DeferredItem<ExcavatorUpgradeItem> STORAGE_NETWORK_UPGRADE = upgrade("storage_network_upgrade", ExcavatorUpgradeType.STORAGE_NETWORK, 1, 1);
+
     private static DeferredItem<ExcavatorUpgradeItem> upgrade(
             String id,
             ExcavatorUpgradeType type,

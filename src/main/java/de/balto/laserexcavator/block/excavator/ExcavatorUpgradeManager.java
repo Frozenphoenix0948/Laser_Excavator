@@ -1,6 +1,7 @@
 package de.balto.laserexcavator.block.excavator;
 
 import de.balto.laserexcavator.config.LaserExcavatorConfig;
+import de.balto.laserexcavator.integration.storage.NetworkStorage;
 import de.balto.laserexcavator.debug.ExcavatorProfiler;
 import de.balto.laserexcavator.item.upgrade.ExcavatorUpgradeItem;
 import de.balto.laserexcavator.item.upgrade.ExcavatorUpgradeType;
@@ -29,9 +30,8 @@ import java.util.function.BooleanSupplier;
 import java.util.function.IntConsumer;
 
 /**
- * Owns the upgrade inventory, cached upgrade tiers, block filter and cached loot
- * tool used by the excavator. Changes are reported back to the block entity so
- * selection/excavation state can be invalidated only when necessary.
+ * Owns upgrades, cached tiers, filters and loot tool; notifies the block entity when target state needs
+ * invalidation.
  */
 public final class ExcavatorUpgradeManager {
     private static final String TAG_BLOCK_FILTER = "BlockFilter";
@@ -63,10 +63,8 @@ public final class ExcavatorUpgradeManager {
     private boolean filterWhitelist;
 
     /**
-     * Hot-path block lookup for the filter. Blocks are registry singletons, so identity
-     * semantics are exactly what we want and avoid hashing Identifiers or scanning
-     * up to sixteen slots for every target/state lookup. The set is rebuilt only when
-     * the filter contents or the installed filter tier changes.
+     * Identity-based Block filter avoids hashing IDs or scanning slots in target lookups; rebuild only when
+     * filter or tier changes.
      */
     private final Set<Block> filteredBlockLookup = Collections.newSetFromMap(new IdentityHashMap<>());
     private int cachedFilterCapacity;
@@ -153,14 +151,14 @@ public final class ExcavatorUpgradeManager {
         if (type == null) return false;
         return switch (type) {
             case SPEED, AUTO_SMELTING, LUCK, SILK_TOUCH, ENERGY_EFFICIENCY, NETHER_COOLING, SOLAR -> true;
-            case AREA, FILTER, FLUID_IGNORE -> false;
+            case AREA, FILTER, FLUID_IGNORE, STORAGE_NETWORK -> false;
         };
     }
 
     public boolean canInstall(int slot, ItemStack stack) {
         ExcavatorUpgradeType type = upgradeType(stack);
         int activeSlots = activeSlotCount();
-        if (type == null || slot < 0 || slot >= activeSlots) return false;
+        if (type == null || slot < 0 || slot >= activeSlots || type == ExcavatorUpgradeType.STORAGE_NETWORK && !NetworkStorage.available()) return false;
 
         for (int other = 0; other < activeSlots; other++) {
             if (other == slot) continue;
@@ -182,6 +180,8 @@ public final class ExcavatorUpgradeManager {
         ensureActiveSlotCountCurrent();
         return cachedUpgradeTiers[type.ordinal()];
     }
+
+    public boolean hasStorageNetwork() { return tier(ExcavatorUpgradeType.STORAGE_NETWORK) > 0 && NetworkStorage.available(); }
 
     public int speedTier() {
         return tier(ExcavatorUpgradeType.SPEED);
@@ -220,6 +220,12 @@ public final class ExcavatorUpgradeManager {
     public int filterCapacity() {
         ensureActiveSlotCountCurrent();
         return cachedFilterCapacity;
+    }
+
+    /** An installed, configured filter can leave blocks above/around excavation targets. */
+    public boolean hasConfiguredFilter() {
+        ensureActiveSlotCountCurrent();
+        return cachedFilterCapacity > 0 && !filteredBlockLookup.isEmpty();
     }
 
     public int maxHorizontalSize() {
@@ -337,9 +343,7 @@ public final class ExcavatorUpgradeManager {
     }
 
     public static boolean isFluidBlock(BlockState state) {
-        // Include normal LiquidBlock implementations and custom/modded blocks
-        // whose default state is intrinsically a fluid. Waterlogged solid blocks
-        // are intentionally not treated as fluid blocks.
+        // Include custom blocks whose default state is fluid, but not waterlogged solid blocks.
         return state.getBlock() instanceof LiquidBlock || !state.getBlock().defaultBlockState().getFluidState().isEmpty();
     }
 
@@ -349,9 +353,8 @@ public final class ExcavatorUpgradeManager {
     }
 
     /**
-     * Only upgrades that change target eligibility need their own private cursor map.
-     * Fortune, silk touch, smelting, speed and energy upgrades only change processing
-     * or drops and can safely share the same world-column cursor.
+     * Only target-eligibility upgrades need private cursors; luck, smelting, speed and energy upgrades can
+     * share column state.
      */
     public boolean usesSharedColumnHeights() {
         return tier(ExcavatorUpgradeType.FILTER) <= 0

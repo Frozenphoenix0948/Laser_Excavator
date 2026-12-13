@@ -19,7 +19,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
 
-/** This cache caches compiled constant and fractional expected-value drops per level and loot mode. */
 public final class ExcavatorLootCache {
     private static final Object UNCACHEABLE = new Object();
     private static final Map<ServerLevel, LevelCache> LEVEL_CACHES = new WeakHashMap<>();

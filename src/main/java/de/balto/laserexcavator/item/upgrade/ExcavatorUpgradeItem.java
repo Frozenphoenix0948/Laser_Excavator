@@ -100,6 +100,10 @@ public final class ExcavatorUpgradeItem extends Item {
                 tooltipComponents.accept(description("Protects the excavator from extreme Nether heat."));
                 tooltipComponents.accept(Component.literal("Allows scanning and excavation in the Nether").withStyle(ChatFormatting.AQUA));
             }
+            case STORAGE_NETWORK -> {
+                tooltipComponents.accept(description("Exports items directly to a connected AE2 or Refined Storage system."));
+                tooltipComponents.accept(description("Allows selection of up to three fuel items to be imported from storage."));
+            }
             case SOLAR -> {
                 tooltipComponents.accept(description("Generates FE from 06:00-18:00."));
                 tooltipComponents.accept(value("Generation", LaserExcavatorConfig.solarEnergyPerTick(tier) + " FE/t"));

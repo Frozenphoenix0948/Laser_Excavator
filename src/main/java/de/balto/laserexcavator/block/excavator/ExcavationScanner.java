@@ -11,10 +11,7 @@ public final class ExcavationScanner {
     private ExcavationScanner() {
     }
 
-    /**
-     * Returns the highest non-air block in the requested Y range.
-     * Fluids and vegetation count as part of the top layer.
-     */
+    /** Find the highest non-air block in range, including fluids and vegetation. */
     public static int findSurfaceY(ServerLevel level, int x, int z, int minY, int maxY) {
         int clampedMinY = Math.max(minY, level.getMinY());
         int clampedMaxY = Math.min(maxY, level.getMaxY());

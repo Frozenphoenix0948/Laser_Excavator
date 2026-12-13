@@ -1,5 +1,17 @@
 package de.balto.laserexcavator.block.renderer;
 
+import com.mojang.blaze3d.pipeline.RenderPipeline;
+import com.mojang.blaze3d.pipeline.ColorTargetState;
+import com.mojang.blaze3d.pipeline.DepthStencilState;
+import com.mojang.blaze3d.platform.CompareOp;
+import com.mojang.blaze3d.vertex.DefaultVertexFormat;
+import com.mojang.blaze3d.vertex.VertexFormat;
+import net.minecraft.client.renderer.MultiBufferSource;
+import net.minecraft.client.renderer.RenderPipelines;
+import net.minecraft.client.renderer.rendertype.RenderSetup;
+import net.minecraft.resources.Identifier;
+import net.neoforged.neoforge.client.event.RenderLevelStageEvent;
+import java.util.Arrays;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import de.balto.laserexcavator.block.blockentities.ExcavatorBlockEntity;
@@ -23,7 +35,6 @@ import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.phys.AABB;
 import org.joml.Vector3f;
-import it.unimi.dsi.fastutil.longs.Long2ObjectAVLTreeMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 
 import java.util.ArrayList;
@@ -31,11 +42,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
 
-final class ExcavatorTransportRenderer {
-
-    // Keep block billboards at normal size through the lower half of their visual range,
-    // then taper through 16 precomputed size bands toward the large-marker appearance.
-    // Corner offsets for all bands are rebuilt once per frame so the hot billboard path avoids per-vertex scaling.
+public final class ExcavatorTransportRenderer {
+    // Block billboards taper across 16 cached size bands; precompute corners once per frame.
     private static final float BLOCK_BILLBOARD_MIN_SCALE = 0.60F;
     private static final int BLOCK_BILLBOARD_TAPER_BAND_COUNT = 16;
     private static final int BLOCK_BILLBOARD_TAPER_LAST_BAND = BLOCK_BILLBOARD_TAPER_BAND_COUNT - 1;
@@ -56,22 +64,18 @@ final class ExcavatorTransportRenderer {
     private static final byte TRANSPORT_PHASE_FIELD = 1;
     private static final byte TRANSPORT_PHASE_DESCENT = 2;
 
-    // Expiration cleanup remains deliberately bounded so large completion bursts cannot
-    // monopolize a rendered frame. Spatial membership uses a separate intrusive timing
-    // wheel driven by predicted 16-block boundary crossings.
+    // Bound expiration cleanup; update spatial membership separately via predicted 16-block crossing ticks.
     private static final int MAX_CLEANUP_OPERATIONS_PER_FRAME = 6;
+    private static final long CAMERA_CHANGE_CACHE_GRACE_TICKS = 20L;
     private static final int SPATIAL_REGION_SIZE = 16;
     private static final int SPATIAL_REGION_SHIFT = 4;
     private static final int REGION_TIMING_WHEEL_SIZE = 128;
     private static final int REGION_TIMING_WHEEL_MASK = REGION_TIMING_WHEEL_SIZE - 1;
-    // Membership is refreshed at most once per client tick. With the minimum configured
-    // transport travel time (1 tick/block), smoothstep velocity peaks below 1.5 blocks/tick,
-    // so 2 blocks safely cover partial-tick motion between membership updates.
+    // Refresh membership once per tick; 2-block padding covers <1.5-block/tick smoothstep motion.
     private static final double REGION_TICK_MOTION_PADDING = 2.0D;
     private static final double REGION_PREDICTION_EPSILON = 1.0E-6D;
 
-    // Conservative padding around a fixed current-position 16^3 region. Region culling
-    // only rejects transports when their complete current region is outside the frustum.
+    // Padded 16^3 regions are culled only when wholly outside the frustum.
     private static final double TRANSPORT_REGION_FRUSTUM_PADDING = 2.5D;
     private static final double BLOCK_ROTATION_RADIANS_PER_TICK = Math.toRadians(5.0D);
     private static final double ITEM_ROTATION_RADIANS_PER_TICK = Math.toRadians(9.0D);
@@ -128,9 +132,7 @@ final class ExcavatorTransportRenderer {
     private float transportMaxRenderDistance;
     private float transportMaxRenderDistanceSq;
 
-    // Shared frame state. A BlockEntityRenderer instance is reused for every excavator,
-    // so camera lookup, trigonometry and geometry preparation only need to happen once
-    // per rendered frame instead of once per block entity.
+    // Share camera, trigonometry and geometry state across all block-entity renders in one frame.
     private long lastVisualConfigGameTime = Long.MIN_VALUE;
     private long lastPreparedRenderTimeBits = Long.MIN_VALUE;
     private double frameCameraWorldX;
@@ -139,10 +141,8 @@ final class ExcavatorTransportRenderer {
     private Frustum frameFrustum;
     private final FrustumCullStats reusableFrustumCullStats = new FrustumCullStats();
     /**
-     * Camera-independent transport cache with camera-relative LOD classification.
-     * Membership follows each transport's current position through fixed 16^3 regions.
-     * Moving between regions is O(1) swap-remove + append. Each occupied region is
-     * classified as INDIVIDUAL, BATCHED, or HIDDEN.
+     * Cache transports in 16^3 current-position regions, with O(1) migrations and INDIVIDUAL/BATCHED/HIDDEN
+     * region LOD.
      */
     private final Map<ExcavatorBlockEntity, TransportRenderState> transportStates = new WeakHashMap<>();
     private int batchRepresentativeVisibilityStamp;
@@ -157,17 +157,17 @@ final class ExcavatorTransportRenderer {
     static RenderType atlasRenderType() { return TRANSPORT_ATLAS_RENDER_TYPE; }
     static RenderType itemAtlasRenderType() { return ITEM_ATLAS_RENDER_TYPE; }
 
+    public static void flushMarkers(RenderLevelStageEvent.AfterOpaqueFeatures event) { MarkerBatch.flush(event); }
+
+    public static void clearMarkers() { MarkerBatch.clear(); }
+
     void render(ExcavatorClientVisuals.VisualSet visuals, ClientLevel level, ExcavatorBlockEntity blockEntity,
                 float partialTick, PoseStack.Pose pose, VertexConsumer atlasConsumer, Frustum frustum, FramePreparation preparation) {
         frameFrustum = frustum;
         renderInternal(visuals, level, blockEntity, partialTick, pose, atlasConsumer, DISTANCE_TIER_UNCLASSIFIED, preparation);
     }
 
-    /**
-     * Synthetic transport benchmark entry point. Everything after the spatial-region
-     * tier decision is the normal production transport renderer. AUTO passes
-     * DISTANCE_TIER_UNCLASSIFIED and therefore uses the production classifier.
-     */
+    /** Synthetic benchmarks reuse the production transport path; AUTO uses the normal distance classifier. */
     void renderForStressTest(
             ExcavatorClientVisuals.VisualSet visuals,
             ClientLevel level,
@@ -200,8 +200,6 @@ final class ExcavatorTransportRenderer {
         if (visuals.transports().isEmpty() || forcedTier == DISTANCE_TIER_HIDDEN
                 || LaserExcavatorClientConfig.transportDebugMode() != TransportDebugMode.NORMAL) return;
         boolean profiling = ExcavatorProfiler.isEnabled();
-        if (profiling) ExcavatorProfiler.recordTransportAtlasConsumer(true,
-                consumer == null ? "null" : consumer.getClass().getName());
         long itemProfile = ExcavatorProfiler.begin(profiling, ExcavatorProfiler.Section.TRANSPORT_RENDER);
         long gameTime = level.getGameTime();
         double renderGameTime = gameTime + partialTick;
@@ -221,16 +219,11 @@ final class ExcavatorTransportRenderer {
                     float dx = cameraX - transportPosition.x;
                     float dy = cameraY - transportPosition.y;
                     float dz = cameraZ - transportPosition.z;
-                    if (dx * dx + dy * dy + dz * dz >= smallMarkerDistanceSq) continue;
-                    if (profiling) ExcavatorProfiler.increment(ExcavatorProfiler.Counter.TEXTURE_ITEM_ATLAS_ITEM_CANDIDATES);
-                    if (!ensureTransportAppearance(cached, level) || cached.itemTexture.blockAtlas()) continue;
-                    int packedLight = resolveRegionPackedLight(cached.region, level, origin, profiling);
+                    if (dx * dx + dy * dy + dz * dz >= smallMarkerDistanceSq || !ensureTransportAppearance(cached, level)
+                            || cached.itemTexture.blockAtlas()) continue;
                     renderTexturedItemBillboard(pose, consumer, cached.itemTexture,
-                            transportPosition.x, transportPosition.y, transportPosition.z, packedLight);
-                    profileTexturedSubmission(ExcavatorProfiler.Counter.TEXTURE_ITEM_ATLAS_ITEMS_EMITTED,
                             transportPosition.x, transportPosition.y, transportPosition.z,
-                            cached.itemTexture.u0(), cached.itemTexture.u1(), cached.itemTexture.v0(), cached.itemTexture.v1(), packedLight, 4,
-                            itemBillboardGeometry.normalX, itemBillboardGeometry.normalY, itemBillboardGeometry.normalZ);
+                            resolveRegionPackedLight(cached.region, level, origin, profiling));
                 }
             }
         }
@@ -239,6 +232,13 @@ final class ExcavatorTransportRenderer {
 
     void clearCachedState(ExcavatorBlockEntity blockEntity) {
         transportStates.remove(blockEntity);
+    }
+
+    void clearCachedStateIfInactive(ExcavatorBlockEntity blockEntity, long gameTime) {
+        TransportRenderState state = transportStates.get(blockEntity);
+        if (state != null && gameTime - state.lastVisibleGameTime >= CAMERA_CHANGE_CACHE_GRACE_TICKS) {
+            clearCachedState(blockEntity);
+        }
     }
 
     void clearAllCachedStates() {
@@ -266,9 +266,13 @@ final class ExcavatorTransportRenderer {
             return;
         }
 
+        TransportDebugMode debugMode = LaserExcavatorClientConfig.transportDebugMode();
+        if (debugMode == TransportDebugMode.DISABLED) {
+            transportStates.remove(blockEntity);
+            return;
+        }
+
         boolean profiling = ExcavatorProfiler.isEnabled();
-        if (profiling) ExcavatorProfiler.recordTransportAtlasConsumer(false,
-                providedAtlasConsumer == null ? "null" : providedAtlasConsumer.getClass().getName());
         long transportProfile = ExcavatorProfiler.begin(profiling, ExcavatorProfiler.Section.TRANSPORT_RENDER);
         long gameTime = level.getGameTime();
         double renderGameTime = gameTime + partialTick;
@@ -285,15 +289,7 @@ final class ExcavatorTransportRenderer {
         float cameraZ = (float) (frameCameraWorldZ - origin.getZ());
         blockNormalsPrepared = false;
         VertexConsumer atlasConsumer = null;
-        TransportDebugMode debugMode = LaserExcavatorClientConfig.transportDebugMode();
-        if (debugMode == TransportDebugMode.DISABLED) {
-            ExcavatorProfiler.end(ExcavatorProfiler.Section.TRANSPORT_RENDER, transportProfile);
-            return;
-        }
-
-        // Fixed current-position regions are deliberately classified conservatively from
-        // their nearest point. If every occupied region is HIDDEN, every current transport
-        // is beyond the configured visual radius and the renderer can stop immediately.
+        // If all conservative region bounds are HIDDEN, skip the entire transport renderer.
         if (!state.regions.isEmpty() && state.hiddenRegions.size() == state.regions.size()) {
             if (profiling) {
                 ExcavatorProfiler.increment(ExcavatorProfiler.Counter.TRANSPORT_HIDDEN_ALL_REGIONS_EARLY_RETURNS);
@@ -346,12 +342,8 @@ final class ExcavatorTransportRenderer {
         float nearestBatchedRegionDistanceSq = nearestBatchedRegionDistanceSq(frameBatchedRegions);
         int batchTargetMarkers = calculateBatchTargetMarkers(nearestBatchedRegionDistanceSq);
 
-        int maximumQueuedMarkers = state.individualTransportCount + batchTargetMarkers;
-        if (emitGeometry) ExcavatorTransportMarkerRenderer.reserveMarkers(maximumQueuedMarkers);
-
-        // INDIVIDUAL is one persistent LOD regime. Cube, billboard, large-marker, and small-marker
-        // are only visual representations chosen from the transport's exact current
-        // distance; their fixed 16^3 region membership does not depend on representation.
+        // Representation (cube, billboard, marker) follows exact distance; region membership is
+        // representation-independent.
         long individualProfile = ExcavatorProfiler.begin(
                 profiling, ExcavatorProfiler.TransportSubsection.INDIVIDUAL_TRANSPORTS
         );
@@ -376,7 +368,6 @@ final class ExcavatorTransportRenderer {
         }
         ExcavatorProfiler.end(ExcavatorProfiler.TransportSubsection.INDIVIDUAL_TRANSPORTS, individualProfile);
 
-        // BATCHED regions provide the candidate set for continuous representative sampling.
         long batchProfile = ExcavatorProfiler.begin(
                 profiling, ExcavatorProfiler.TransportSubsection.BATCHED_MARKERS
         );
@@ -444,7 +435,8 @@ final class ExcavatorTransportRenderer {
                 || (isAutomaticTierMode(forcedTier) && isWholeTransportEnvelopeHidden(blockEntity));
         ExcavatorProfiler.end(ExcavatorProfiler.TransportSubsection.HIDDEN_WHOLE_EFFECT_TEST, hiddenProfile);
         if (wholeEffectHidden) {
-            transportStates.remove(blockEntity);
+            if (forcedTier == DISTANCE_TIER_HIDDEN) clearCachedState(blockEntity);
+            else clearCachedStateIfInactive(blockEntity, gameTime);
             if (profiling) {
                 ExcavatorProfiler.increment(ExcavatorProfiler.Counter.TRANSPORT_HIDDEN_WHOLE_EFFECT_REJECTS);
                 ExcavatorProfiler.add(ExcavatorProfiler.Counter.TRANSPORT_HIDDEN_WHOLE_EFFECT_VISUALS_SKIPPED, transports.size());
@@ -452,11 +444,19 @@ final class ExcavatorTransportRenderer {
             return null;
         }
 
-        TransportRenderState state = transportStates.computeIfAbsent(blockEntity, ignored -> new TransportRenderState());
+        TransportRenderState state = transportStates.get(blockEntity);
+        if (state == null || state.sourceVisuals != visuals
+                || state.sourceResetRevision != visuals.transportResetRevision()
+                || (state.lastRemovalRevision < visuals.transportRemovalRevision()
+                && visuals.transportRemovalSequence(state.lastRemovalRevision + 1L) == Long.MIN_VALUE)) {
+            state = new TransportRenderState(visuals);
+            transportStates.put(blockEntity, state);
+        }
+        state.lastVisibleGameTime = gameTime;
         long cacheProfile = ExcavatorProfiler.begin(profiling, ExcavatorProfiler.TransportSubsection.CACHE_SYNC);
         syncNewTransports(state, transports, gameTime, renderGameTime, origin, profiling);
         ExcavatorProfiler.end(ExcavatorProfiler.TransportSubsection.CACHE_SYNC, cacheProfile);
-        cleanupTransportCacheBounded(state, transports, gameTime, profiling);
+        cleanupTransportCacheBounded(state, visuals, profiling);
         if (LaserExcavatorClientConfig.transportDebugMode() != TransportDebugMode.DISABLED) {
             long membershipProfile = ExcavatorProfiler.begin(profiling, ExcavatorProfiler.TransportSubsection.REGION_MEMBERSHIP);
             updateSpatialRegionMembership(state, gameTime, renderGameTime, origin, profiling);
@@ -479,10 +479,6 @@ final class ExcavatorTransportRenderer {
             float cameraZ,
             boolean profiling
     ) {
-        int reserveCount = 0;
-        for (TransportRegion region : state.regions) reserveCount += region.members.size();
-        ExcavatorTransportMarkerRenderer.reserveMarkers(reserveCount);
-
         FrustumCullStats stats = profiling ? reusableFrustumCullStats : null;
         if (stats != null) stats.reset();
 
@@ -497,7 +493,7 @@ final class ExcavatorTransportRenderer {
                 float relZ = transportPosition.z - cameraZ;
                 float distanceSq = relX * relX + relY * relY + relZ * relZ;
                 if (distanceSq > transportMaxRenderDistanceSq) continue;
-                ExcavatorTransportMarkerRenderer.queueBatchedSmallMarkerReserved(
+                MarkerBatch.queueBatchedSmallMarker(
                         relX, relY, relZ,
                         resolveLitTransportMarkerColor(cached, level, origin, profiling)
                 );
@@ -513,11 +509,7 @@ final class ExcavatorTransportRenderer {
         }
     }
 
-    /**
-     * Discovers only newly appended transports. New visuals are materialized directly in
-     * the spatial region containing their current interpolated position, then prediction-
-     * gated tick updates move them through fixed 16^3 regions as the trajectory advances.
-     */
+    /** Ingest only appended transports into their current region; prediction-gated ticks update membership. */
     private void syncNewTransports(
             TransportRenderState state,
             List<ExcavatorClientVisuals.TransportVisual> transports,
@@ -548,9 +540,7 @@ final class ExcavatorTransportRenderer {
             if (gameTime >= endGameTime) continue;
 
             CachedTransport cached = new CachedTransport(transport, endGameTime);
-            // Queued visual packets can arrive several ticks after their server start time.
-            // Materialize directly into the region containing the transport *now* rather
-            // than briefly placing an aged transport back in the source region encoded by its event.
+            // Account for delayed packets by inserting visuals at their current interpolated positions.
             calculateCachedTransportPosition(cached, renderGameTime);
             int cellX = Mth.floor(cached.frameX) >> SPATIAL_REGION_SHIFT;
             int cellY = Mth.floor(cached.frameY) >> SPATIAL_REGION_SHIFT;
@@ -565,8 +555,7 @@ final class ExcavatorTransportRenderer {
 
             cached.active = true;
             addToRegion(state, region, cached);
-            linkInsertionTail(state, cached);
-            linkExpirationBucket(state, cached);
+            state.cachedBySequence.put(cached.sequenceId, cached);
             scheduleRegionCheck(state, cached, predictNextRegionCheckTick(cached, renderGameTime));
             if (profiling) added++;
         }
@@ -578,11 +567,8 @@ final class ExcavatorTransportRenderer {
     }
 
     /**
-     * Fast whole-effect HIDDEN test. The complete transport path is contained by the
-     * union of the selected excavation volume, the force-field plane and the excavator
-     * destination. If the nearest point of that conservative world-space envelope is
-     * already beyond max render distance, every present and future transport is hidden.
-     * This is deliberately evaluated before renderer-cache synchronization.
+     * Before cache sync, reject the whole effect when its conservative excavation-to-destination envelope
+     * lies beyond rendering range.
      */
     private boolean isWholeTransportEnvelopeHidden(ExcavatorBlockEntity blockEntity) {
         ExcavatorArea area = blockEntity.getExcavatorArea();
@@ -605,11 +591,8 @@ final class ExcavatorTransportRenderer {
     }
 
     /**
-     * Processes only timing-wheel entries whose predicted 16-block boundary crossing is
-     * due. Each active transport is linked into exactly one of 128 intrusive buckets, so
-     * ordinary ticks do no full transport scan and scheduling/removal remain O(1). If an
-     * excavator was not rendered for a while, at most one full wheel rotation is visited
-     * to catch every overdue absolute tick.
+     * Check only due entries in a 128-bucket intrusive timing wheel; O(1) scheduling avoids full scans.
+     * Catch up at most one rotation.
      */
     private void updateSpatialRegionMembership(
             TransportRenderState state,
@@ -650,8 +633,7 @@ final class ExcavatorTransportRenderer {
                 CachedTransport next = cached.regionCheckNext;
                 wheelEntriesVisited++;
 
-                // A wheel slot can also contain a crossing from a future rotation. The
-                // absolute scheduled tick distinguishes it without any heap or tree lookup.
+                // Use absolute scheduled ticks to distinguish future rotations of the same wheel slot.
                 if (!cached.active) {
                     unscheduleRegionCheck(state, cached);
                     cached = next;
@@ -762,12 +744,8 @@ final class ExcavatorTransportRenderer {
     }
 
     /**
-     * Predicts the next client tick on which this deterministic smoothstep trajectory can
-     * leave its current 16^3 region. The inverse smoothstep is solved only when an exact
-     * membership check is already due, so the binary search runs near actual boundary
-     * crossings rather than once per frame. A prediction is only an optimization hint: if
-     * rounding puts a due check just before the crossing, the next prediction schedules the
-     * following tick and the padded region bounds keep LOD/culling conservative meanwhile.
+     * Predict smoothstep region crossings by inverting the curve only on due checks. Early rounding is
+     * harmless because region bounds are padded.
      */
     private long predictNextRegionCheckTick(CachedTransport cached, double fromTime) {
         if (fromTime >= cached.endGameTime) return Long.MAX_VALUE;
@@ -877,21 +855,27 @@ final class ExcavatorTransportRenderer {
         return (low + high) * 0.5D;
     }
 
-    /**
-     * Classifies every occupied current-position region as exactly one visible regime.
-     * The nearest point of the fixed region AABB keeps a boundary region in the
-     * higher-quality tier until the complete 16^3 region crosses the distance threshold.
-     */
+    /** Classify regions by nearest AABB point, conservatively retaining higher-quality LOD at boundaries. */
     private void classifySpatialRegions(
             TransportRenderState state,
             byte forcedTier,
             boolean profiling
     ) {
+        double cameraDx = frameCameraWorldX - state.lodCameraX;
+        double cameraDy = frameCameraWorldY - state.lodCameraY;
+        double cameraDz = frameCameraWorldZ - state.lodCameraZ;
+        if (!state.lodDirty && state.lodForcedTier == forcedTier
+                && state.lodBatchDistanceSq == batchDistanceSq
+                && state.lodMaxDistanceSq == transportMaxRenderDistanceSq
+                && (!isAutomaticTierMode(forcedTier)
+                || cameraDx * cameraDx + cameraDy * cameraDy + cameraDz * cameraDz <= state.lodSafeMovementSq)) {
+            return;
+        }
+
         state.individualRegions.clear();
         state.batchedRegions.clear();
         state.hiddenRegions.clear();
-        state.individualTransportCount = 0;
-
+        double safeCameraMovement = Double.POSITIVE_INFINITY;
         int tested = 0;
         for (TransportRegion region : state.regions) {
             if (region.members.isEmpty()) continue;
@@ -901,12 +885,16 @@ final class ExcavatorTransportRenderer {
                         frameCameraWorldX, frameCameraWorldY, frameCameraWorldZ, region.worldLodBounds
                 );
                 tier = classifyDistanceTier((float) nearestDistanceSq);
+                double distance = Math.sqrt(nearestDistanceSq);
+                safeCameraMovement = Math.min(safeCameraMovement, Math.min(
+                        Math.abs(distance - batchDistance),
+                        Math.abs(distance - transportMaxRenderDistance)
+                ));
             }
 
             region.tier = tier;
             if (tier == DISTANCE_TIER_INDIVIDUAL) {
                 state.individualRegions.add(region);
-                state.individualTransportCount += region.members.size();
             } else if (tier == DISTANCE_TIER_BATCHED) {
                 state.batchedRegions.add(region);
             } else {
@@ -915,6 +903,15 @@ final class ExcavatorTransportRenderer {
             tested++;
         }
 
+        state.lodCameraX = frameCameraWorldX;
+        state.lodCameraY = frameCameraWorldY;
+        state.lodCameraZ = frameCameraWorldZ;
+        double safeMovement = Math.max(0.0D, safeCameraMovement - 0.01D);
+        state.lodSafeMovementSq = safeMovement * safeMovement;
+        state.lodBatchDistanceSq = batchDistanceSq;
+        state.lodMaxDistanceSq = transportMaxRenderDistanceSq;
+        state.lodForcedTier = forcedTier;
+        state.lodDirty = false;
         if (profiling) {
             ExcavatorProfiler.increment(ExcavatorProfiler.Counter.TRANSPORT_REGION_LOD_PASSES);
             ExcavatorProfiler.add(ExcavatorProfiler.Counter.TRANSPORT_REGION_LOD_TESTS, tested);
@@ -950,45 +947,29 @@ final class ExcavatorTransportRenderer {
         return dx * dx + dy * dy + dz * dz;
     }
 
-    /**
-     * Removes expired or server-trimmed transports with a separate fixed operation
-     * budget. Each cached transport participates in two intrusive indexes: insertion
-     * order and an end-tick bucket. Removing through either path unlinks it from both
-     * immediately, so cleanup never spends budget revisiting stale queue entries.
-     */
     private void cleanupTransportCacheBounded(
             TransportRenderState state,
-            List<ExcavatorClientVisuals.TransportVisual> transports,
-            long gameTime,
+            ExcavatorClientVisuals.VisualSet visuals,
             boolean profiling
     ) {
-        long firstRemainingSequence = transports.isEmpty()
-                ? Long.MAX_VALUE
-                : transports.get(0).sequenceId();
-        boolean hasExpired = hasExpiredBucket(state, gameTime);
-        boolean hasTrimWork = state.insertionHead != null
-                && state.insertionHead.sequenceId < firstRemainingSequence;
-        if (!hasExpired && !hasTrimWork) return;
-
+        long newestRevision = visuals.transportRemovalRevision();
+        if (state.lastRemovalRevision == newestRevision) return;
         long cleanupProfile = ExcavatorProfiler.begin(
                 profiling, ExcavatorProfiler.TransportSubsection.CACHE_CLEANUP
         );
-
         int operations = 0;
+        int visited = 0;
         int removedRegions = 0;
         int removedTransports = 0;
-
-        while (operations < MAX_CLEANUP_OPERATIONS_PER_FRAME && hasExpiredBucket(state, gameTime)) {
-            long expiryTick = state.expirationBuckets.firstLongKey();
-            ExpirationBucket bucket = state.expirationBuckets.get(expiryTick);
-            CachedTransport cached = bucket != null ? bucket.first : null;
-            if (cached == null) {
-                // Defensive recovery for a malformed empty bucket. Normal unlinking removes
-                // empty buckets immediately, so this branch should never execute.
-                state.expirationBuckets.remove(expiryTick);
-                continue;
-            }
-
+        while (state.lastRemovalRevision < newestRevision && visited < 64
+                && operations < MAX_CLEANUP_OPERATIONS_PER_FRAME) {
+            long revision = state.lastRemovalRevision + 1L;
+            long sequenceId = visuals.transportRemovalSequence(revision);
+            if (sequenceId == Long.MIN_VALUE) break;
+            state.lastRemovalRevision = revision;
+            visited++;
+            CachedTransport cached = state.cachedBySequence.remove(sequenceId);
+            if (cached == null) continue;
             boolean regionRemoved = removeCachedTransport(state, cached);
             operations++;
             if (profiling) {
@@ -996,112 +977,14 @@ final class ExcavatorTransportRenderer {
                 removedTransports++;
             }
         }
-
-        while (operations < MAX_CLEANUP_OPERATIONS_PER_FRAME && state.insertionHead != null) {
-            CachedTransport cached = state.insertionHead;
-            if (cached.sequenceId >= firstRemainingSequence) break;
-
-            boolean regionRemoved = removeCachedTransport(state, cached);
-            operations++;
-            if (profiling) {
-                if (regionRemoved) removedRegions++;
-                removedTransports++;
-            }
-        }
-
         if (profiling) {
-            boolean cleanupBacklog = hasExpiredBucket(state, gameTime)
-                    || (state.insertionHead != null
-                    && state.insertionHead.sequenceId < firstRemainingSequence);
             ExcavatorProfiler.add(ExcavatorProfiler.Counter.TRANSPORT_CACHE_REMOVALS, removedTransports);
             ExcavatorProfiler.add(ExcavatorProfiler.Counter.TRANSPORT_REGION_REMOVALS, removedRegions);
-            if (cleanupBacklog && operations >= MAX_CLEANUP_OPERATIONS_PER_FRAME) {
+            if (state.lastRemovalRevision < newestRevision && operations >= MAX_CLEANUP_OPERATIONS_PER_FRAME) {
                 ExcavatorProfiler.increment(ExcavatorProfiler.Counter.TRANSPORT_CLEANUP_BUDGET_HITS);
             }
         }
-
-        ExcavatorProfiler.end(
-                ExcavatorProfiler.TransportSubsection.CACHE_CLEANUP,
-                cleanupProfile
-        );
-    }
-
-    private static boolean hasExpiredBucket(TransportRenderState state, long gameTime) {
-        return !state.expirationBuckets.isEmpty()
-                && state.expirationBuckets.firstLongKey() <= gameTime;
-    }
-
-    private static void linkInsertionTail(TransportRenderState state, CachedTransport cached) {
-        cached.insertionPrev = state.insertionTail;
-        cached.insertionNext = null;
-        if (state.insertionTail == null) {
-            state.insertionHead = cached;
-        } else {
-            state.insertionTail.insertionNext = cached;
-        }
-        state.insertionTail = cached;
-    }
-
-    private static void unlinkInsertion(TransportRenderState state, CachedTransport cached) {
-        CachedTransport previous = cached.insertionPrev;
-        CachedTransport next = cached.insertionNext;
-        if (previous == null) {
-            if (state.insertionHead == cached) state.insertionHead = next;
-        } else {
-            previous.insertionNext = next;
-        }
-        if (next == null) {
-            if (state.insertionTail == cached) state.insertionTail = previous;
-        } else {
-            next.insertionPrev = previous;
-        }
-        cached.insertionPrev = null;
-        cached.insertionNext = null;
-    }
-
-    private static void linkExpirationBucket(TransportRenderState state, CachedTransport cached) {
-        ExpirationBucket bucket = state.expirationBuckets.get(cached.endGameTime);
-        if (bucket == null) {
-            bucket = new ExpirationBucket(cached.endGameTime);
-            state.expirationBuckets.put(cached.endGameTime, bucket);
-        }
-
-        cached.expirationBucket = bucket;
-        cached.expiryPrev = bucket.last;
-        cached.expiryNext = null;
-        if (bucket.last == null) {
-            bucket.first = cached;
-        } else {
-            bucket.last.expiryNext = cached;
-        }
-        bucket.last = cached;
-        bucket.size++;
-    }
-
-    private static void unlinkExpirationBucket(TransportRenderState state, CachedTransport cached) {
-        ExpirationBucket bucket = cached.expirationBucket;
-        if (bucket == null) return;
-
-        CachedTransport previous = cached.expiryPrev;
-        CachedTransport next = cached.expiryNext;
-        if (previous == null) {
-            bucket.first = next;
-        } else {
-            previous.expiryNext = next;
-        }
-        if (next == null) {
-            bucket.last = previous;
-        } else {
-            next.expiryPrev = previous;
-        }
-
-        cached.expirationBucket = null;
-        cached.expiryPrev = null;
-        cached.expiryNext = null;
-        bucket.size--;
-        if (bucket.size == 0) {
-            state.expirationBuckets.remove(bucket.endGameTime);
-        }
+        ExcavatorProfiler.end(ExcavatorProfiler.TransportSubsection.CACHE_CLEANUP, cleanupProfile);
     }
 
     private byte classifyDistanceTier(float distanceSq) {
@@ -1111,9 +994,8 @@ final class ExcavatorTransportRenderer {
     }
 
     /**
-     * Allocation-free key for fixed current-position 16^3 regions. Coordinates are local
-     * to the excavator and use 21 signed bits per axis, far beyond any practical excavator
-     * volume. Block/item kind is intentionally not part of spatial membership.
+     * Pack excavator-local signed 21-bit X/Y/Z region coordinates; block/item type does not affect
+     * membership.
      */
     private static long packSpatialRegionKey(int x, int y, int z) {
         return ((long) x & 0x1FFFFFL)
@@ -1122,12 +1004,14 @@ final class ExcavatorTransportRenderer {
     }
 
     private void addRegion(TransportRenderState state, TransportRegion region) {
+        state.lodDirty = true;
         region.stateIndex = state.regions.size();
         state.regions.add(region);
         state.regionsByKey.put(region.key, region);
     }
 
     private void removeRegion(TransportRenderState state, TransportRegion region) {
+        state.lodDirty = true;
         state.regionsByKey.remove(region.key);
         int index = region.stateIndex;
         if (index < 0 || index >= state.regions.size()) return;
@@ -1148,10 +1032,7 @@ final class ExcavatorTransportRenderer {
         state.activeTransportCount++;
     }
 
-    /**
-     * Moves one active transport between current-position regions without changing the
-     * global active count. Returns true when the source region becomes empty and is removed.
-     */
+    /** Move one live transport between regions without changing the total; report when the source empties. */
     private boolean moveToRegion(TransportRenderState state, CachedTransport cached, TransportRegion target) {
         TransportRegion sourceRegion = cached.region;
         if (sourceRegion == target) return false;
@@ -1200,8 +1081,6 @@ final class ExcavatorTransportRenderer {
     /** Returns true when removing this transport also removed its now-empty spatial region. */
     private boolean removeCachedTransport(TransportRenderState state, CachedTransport cached) {
         if (!cached.active) return false;
-        unlinkInsertion(state, cached);
-        unlinkExpirationBucket(state, cached);
         unscheduleRegionCheck(state, cached);
         boolean removedRegion = removeFromRegion(state, cached);
         cached.active = false;
@@ -1239,10 +1118,8 @@ final class ExcavatorTransportRenderer {
     }
 
     /**
-     * Stable representative rendering for the continuous BATCHED regime.
-     * Representatives persist while their transport remains active, visible and batched.
-     * When the distance-derived cap shrinks or grows, the existing representatives are
-     * trimmed/refilled instead of resampling the complete set every frame.
+     * Keep stable representatives in BATCHED mode; trim/refill as distance caps change rather than
+     * resampling.
      */
     private int queueBatchedRegionMarkers(
             List<TransportRegion> regions,
@@ -1353,7 +1230,7 @@ final class ExcavatorTransportRenderer {
             CachedTransport cached = stableRepresentatives.get(i);
             calculateCachedTransportPosition(cached, renderGameTime);
             if (emitGeometry) {
-                ExcavatorTransportMarkerRenderer.queueBatchedSmallMarkerReserved(
+                MarkerBatch.queueBatchedSmallMarker(
                         transportPosition.x - cameraX,
                         transportPosition.y - cameraY,
                         transportPosition.z - cameraZ,
@@ -1402,9 +1279,7 @@ final class ExcavatorTransportRenderer {
         private final ItemStack visualStack;
         private ExcavatorClientVisuals.ItemBillboardTexture itemTexture;
         private int markerRgb = -1;
-        // Final marker RGB is cached for the current 16^3 spatial region. A transport
-        // only recomputes this when it crosses a region boundary, so distant markers
-        // do not perform light lookups or RGB math every frame.
+        // Cache marker lighting per current 16^3 region; recompute only on boundary crossing.
         private int litMarkerRgb = -1;
         private long litMarkerRegionKey = Long.MIN_VALUE;
         private float blockU0;
@@ -1432,18 +1307,14 @@ final class ExcavatorTransportRenderer {
         private final float descentCurve2;
         private final float descentCurve3;
         private byte animationPhase = TRANSPORT_PHASE_LIFT;
-        // Animation time is monotonic once this visual has been materialized. The raw
-        // level gameTime + partialTick clock can briefly move backwards when the
-        // integrated server stalls; clamping here prevents airborne transports from
-        // visibly rewinding.
+        // Clamp animation time against integrated-server stalls to prevent transports moving backward.
         private double lastAnimationRenderTime = Double.NEGATIVE_INFINITY;
         private long framePositionRenderTimeBits = Long.MIN_VALUE;
         private float frameX;
         private float frameY;
         private float frameZ;
 
-        // Intrusive timing-wheel membership for the next predicted 16-block boundary.
-        // No scheduler node is allocated: CachedTransport itself is the wheel node.
+        // CachedTransport acts as its own timing-wheel node; no scheduler allocation.
         private long scheduledRegionCheckTick = Long.MAX_VALUE;
         private int regionCheckWheelIndex = -1;
         private CachedTransport regionCheckPrev;
@@ -1453,14 +1324,6 @@ final class ExcavatorTransportRenderer {
         private int regionMemberIndex = -1;
         private boolean active;
         private boolean batchRepresentative;
-
-        // Intrusive cache indexes let lifecycle removal unlink the transport from both
-        // insertion and expiry orderings without allocating auxiliary nodes.
-        private CachedTransport insertionPrev;
-        private CachedTransport insertionNext;
-        private ExpirationBucket expirationBucket;
-        private CachedTransport expiryPrev;
-        private CachedTransport expiryNext;
 
         private CachedTransport(ExcavatorClientVisuals.TransportVisual transport, long endGameTime) {
             this.sequenceId = transport.sequenceId();
@@ -1498,18 +1361,6 @@ final class ExcavatorTransportRenderer {
             float descentBase3 = -2.0F * descentInv2 * descentInv;
             this.descentCurve2 = transport.descentDeltaY() * descentBase2;
             this.descentCurve3 = transport.descentDeltaY() * descentBase3;
-
-        }
-    }
-
-    private static final class ExpirationBucket {
-        private final long endGameTime;
-        private CachedTransport first;
-        private CachedTransport last;
-        private int size;
-
-        private ExpirationBucket(long endGameTime) {
-            this.endGameTime = endGameTime;
         }
     }
 
@@ -1570,26 +1421,33 @@ final class ExcavatorTransportRenderer {
         private final List<TransportRegion> visibleRegionScratch = new ArrayList<>();
         private final List<CachedTransport> batchedRepresentatives = new ArrayList<>();
 
-        // Each transport is linked directly into insertion order and an expiry bucket,
-        // allowing removal from both lifecycle indexes without auxiliary nodes.
-        private CachedTransport insertionHead;
-        private CachedTransport insertionTail;
-        private final Long2ObjectAVLTreeMap<ExpirationBucket> expirationBuckets =
-                new Long2ObjectAVLTreeMap<>();
+        private final Long2ObjectOpenHashMap<CachedTransport> cachedBySequence = new Long2ObjectOpenHashMap<>();
+        private final ExcavatorClientVisuals.VisualSet sourceVisuals;
+        private final long sourceResetRevision;
+        private long lastRemovalRevision;
         private long lastSeenSequence = Long.MIN_VALUE;
         private int activeTransportCount;
-        private int individualTransportCount;
-        // Fixed-size intrusive timing wheel. Only bucket-head references are stored here;
-        // transports provide the linked-list nodes themselves.
+        private long lastVisibleGameTime;
+        private boolean lodDirty = true;
+        private byte lodForcedTier = DISTANCE_TIER_UNCLASSIFIED;
+        private float lodBatchDistanceSq;
+        private float lodMaxDistanceSq;
+        private double lodCameraX;
+        private double lodCameraY;
+        private double lodCameraZ;
+        private double lodSafeMovementSq;
+        // The fixed intrusive timing wheel stores heads only; transports carry the list links.
         private final CachedTransport[] regionCheckWheel = new CachedTransport[REGION_TIMING_WHEEL_SIZE];
         private long lastRegionMembershipTick = Long.MIN_VALUE;
+
+        private TransportRenderState(ExcavatorClientVisuals.VisualSet visuals) {
+            sourceVisuals = visuals;
+            sourceResetRevision = visuals.transportResetRevision();
+            lastRemovalRevision = visuals.transportRemovalRevision();
+        }
     }
 
-    /**
-     * Resolves a marker color at most once per transport. The underlying block/item
-     * average is itself cached globally, so the steady-state marker path only reads
-     * the packed RGB already stored on CachedTransport.
-     */
+    /** Cache each transport marker RGB once; block/item average colors are also globally cached. */
     private int resolveTransportMarkerColor(CachedTransport cached, ClientLevel level) {
         int rgb = cached.markerRgb;
         if (rgb >= 0) return rgb;
@@ -1604,12 +1462,7 @@ final class ExcavatorTransportRenderer {
         return rgb;
     }
 
-    /**
-     * Applies a cheap approximation of Minecraft world lighting to a marker color.
-     * Lighting is sampled once per occupied 16^3 region and the final RGB is cached
-     * on the transport until it crosses into another region. Steady-state marker
-     * rendering is therefore still just a packed-int read.
-     */
+    /** Sample Minecraft lighting per 16^3 region; cache the resulting marker RGB until region crossing. */
     private int resolveLitTransportMarkerColor(
             CachedTransport cached,
             ClientLevel level,
@@ -1643,9 +1496,7 @@ final class ExcavatorTransportRenderer {
         int packedLight = resolveRegionPackedLight(region, level, origin, profiling);
         int lightLevel = Math.max(LightCoordsUtil.block(packedLight), LightCoordsUtil.sky(packedLight));
 
-        // Intentionally keep markers darker than the represented block/item. Bright
-        // markers stand out too strongly at dot LOD, while slightly dark markers blend
-        // into the scene better: level 0 -> 35%, level 15 -> 80%.
+        // Keep dot markers dim (35–80% across light levels 0–15) to blend into the scene.
         int lightPercent = 35 + lightLevel * 3;
         region.cachedMarkerLightPercent = lightPercent;
         return lightPercent;
@@ -1660,49 +1511,22 @@ final class ExcavatorTransportRenderer {
     }
 
     private boolean ensureTransportAppearance(CachedTransport cached, ClientLevel level) {
-        boolean profiling = ExcavatorProfiler.isEnabled();
         if (cached.appearanceResolved) {
-            boolean resolved = cached.blockItem ? cached.blockU1 > cached.blockU0 : cached.itemTexture != null;
-            if (profiling) {
-                ExcavatorProfiler.increment(ExcavatorProfiler.Counter.TEXTURE_APPEARANCE_CACHE_HITS);
-                ExcavatorProfiler.increment(resolved ? ExcavatorProfiler.Counter.TEXTURE_APPEARANCE_SUCCESSES
-                        : ExcavatorProfiler.Counter.TEXTURE_APPEARANCE_FAILURES);
-            }
-            return resolved;
+            return cached.blockItem ? cached.blockU1 > cached.blockU0 : cached.itemTexture != null;
         }
-        if (profiling) ExcavatorProfiler.increment(ExcavatorProfiler.Counter.TEXTURE_APPEARANCE_RESOLVES);
         cached.appearanceResolved = true;
-        if (cached.visualStack.isEmpty()) {
-            if (profiling) {
-                ExcavatorProfiler.increment(ExcavatorProfiler.Counter.TEXTURE_EMPTY_STACKS);
-                ExcavatorProfiler.increment(ExcavatorProfiler.Counter.TEXTURE_APPEARANCE_FAILURES);
-            }
-            return false;
-        }
+        if (cached.visualStack.isEmpty()) return false;
 
         if (cached.blockItem) {
-            if (!(cached.visualStack.getItem() instanceof BlockItem blockItem)) {
-                if (profiling) {
-                    ExcavatorProfiler.increment(ExcavatorProfiler.Counter.TEXTURE_NOT_BLOCK_ITEM);
-                    ExcavatorProfiler.increment(ExcavatorProfiler.Counter.TEXTURE_APPEARANCE_FAILURES);
-                }
-                return false;
-            }
+            if (!(cached.visualStack.getItem() instanceof BlockItem blockItem)) return false;
             ExcavatorClientVisuals.BlockCubeTexture texture =
                     ExcavatorClientVisuals.resolveBlockTexture(blockItem);
-            if (texture == null) {
-                if (profiling) {
-                    ExcavatorProfiler.increment(ExcavatorProfiler.Counter.TEXTURE_MISSING_BLOCK_TEXTURE);
-                    ExcavatorProfiler.increment(ExcavatorProfiler.Counter.TEXTURE_APPEARANCE_FAILURES);
-                }
-                return false;
-            }
+            if (texture == null) return false;
             cached.blockU0 = texture.u0();
             cached.blockU1 = texture.u1();
             cached.blockV0 = texture.v0();
             cached.blockV1 = texture.v1();
             cached.markerRgb = texture.markerRgb();
-            if (profiling) ExcavatorProfiler.increment(ExcavatorProfiler.Counter.TEXTURE_APPEARANCE_SUCCESSES);
             return true;
         }
 
@@ -1710,31 +1534,7 @@ final class ExcavatorTransportRenderer {
         cached.itemTexture = ExcavatorClientVisuals.resolveItemTexture(
                 cached.visualStack, level, seed
         );
-        if (profiling) {
-            if (cached.itemTexture == null) {
-                ExcavatorProfiler.increment(ExcavatorProfiler.Counter.TEXTURE_MISSING_ITEM_TEXTURE);
-                ExcavatorProfiler.increment(ExcavatorProfiler.Counter.TEXTURE_APPEARANCE_FAILURES);
-            } else ExcavatorProfiler.increment(ExcavatorProfiler.Counter.TEXTURE_APPEARANCE_SUCCESSES);
-        }
         return cached.itemTexture != null;
-    }
-
-    private static void profileTexturedSubmission(ExcavatorProfiler.Counter type, float x, float y, float z,
-                                                  float u0, float u1, float v0, float v1, int packedLight,
-                                                  int vertexCount, float nx, float ny, float nz) {
-        if (!ExcavatorProfiler.isEnabled()) return;
-        ExcavatorProfiler.increment(type);
-        ExcavatorProfiler.add(ExcavatorProfiler.Counter.TEXTURE_VERTICES_EMITTED, vertexCount);
-        if (!Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(z))
-            ExcavatorProfiler.increment(ExcavatorProfiler.Counter.TEXTURE_BAD_POSITIONS);
-        if (!Float.isFinite(u0) || !Float.isFinite(u1) || !Float.isFinite(v0) || !Float.isFinite(v1)
-                || u0 < 0F || u1 > 1F || v0 < 0F || v1 > 1F || u1 <= u0 || v1 <= v0)
-            ExcavatorProfiler.increment(ExcavatorProfiler.Counter.TEXTURE_BAD_UVS);
-        float normSq = nx * nx + ny * ny + nz * nz;
-        if (!Float.isFinite(normSq) || normSq < 0.01F)
-            ExcavatorProfiler.increment(ExcavatorProfiler.Counter.TEXTURE_BAD_NORMALS);
-        if (LightCoordsUtil.block(packedLight) == 0 && LightCoordsUtil.sky(packedLight) == 0)
-            ExcavatorProfiler.increment(ExcavatorProfiler.Counter.TEXTURE_ZERO_LIGHT);
     }
 
     private int resolveRegionPackedLight(
@@ -1802,11 +1602,11 @@ final class ExcavatorTransportRenderer {
                     float relY = -cameraDeltaY;
                     float relZ = -cameraDeltaZ;
                     if (distanceSq < smallMarkerDistanceSq) {
-                        ExcavatorTransportMarkerRenderer.queueLargeMarkerReserved(
+                        MarkerBatch.queueLargeMarker(
                                 relX, relY, relZ, resolveLitTransportMarkerColor(cached, level, origin, profiling)
                         );
                     } else {
-                        ExcavatorTransportMarkerRenderer.queueIndividualSmallMarkerReserved(
+                        MarkerBatch.queueIndividualSmallMarker(
                                 relX, relY, relZ, resolveLitTransportMarkerColor(cached, level, origin, profiling)
                         );
                     }
@@ -1820,9 +1620,7 @@ final class ExcavatorTransportRenderer {
                 long billboardProfile = ExcavatorProfiler.begin(
                         sampleBillboard, ExcavatorProfiler.TransportSubsection.BLOCK_BILLBOARD_RENDERING
                 );
-                if (profiling && emitGeometry) ExcavatorProfiler.increment(ExcavatorProfiler.Counter.TEXTURE_BILLBOARD_CANDIDATES);
                 if (emitGeometry && ensureTransportAppearance(cached, level)) {
-                    int packedLight = resolveRegionPackedLight(cached.region, level, origin, profiling);
                     renderTexturedBlockBillboard(
                             basePose,
                             consumer,
@@ -1830,13 +1628,9 @@ final class ExcavatorTransportRenderer {
                             transportPosition.x,
                             transportPosition.y,
                             transportPosition.z,
-                            packedLight,
+                            resolveRegionPackedLight(cached.region, level, origin, profiling),
                             billboardBand
                     );
-                    profileTexturedSubmission(ExcavatorProfiler.Counter.TEXTURE_BILLBOARDS_EMITTED,
-                            transportPosition.x, transportPosition.y, transportPosition.z,
-                            cached.blockU0, cached.blockU1, cached.blockV0, cached.blockV1, packedLight, 4,
-                            blockBillboardNormalX, blockBillboardNormalY, blockBillboardNormalZ);
                 }
                 ExcavatorProfiler.end(
                         ExcavatorProfiler.TransportSubsection.BLOCK_BILLBOARD_RENDERING, billboardProfile
@@ -1848,9 +1642,7 @@ final class ExcavatorTransportRenderer {
             long cubeProfile = ExcavatorProfiler.begin(
                     sampleCube, ExcavatorProfiler.TransportSubsection.BLOCK_CUBE_RENDERING
             );
-            if (profiling && emitGeometry) ExcavatorProfiler.increment(ExcavatorProfiler.Counter.TEXTURE_CUBE_CANDIDATES);
             if (emitGeometry && ensureTransportAppearance(cached, level)) {
-                int packedLight = resolveRegionPackedLight(cached.region, level, origin, profiling);
                 renderTexturedCube(
                         basePose,
                         consumer,
@@ -1861,12 +1653,8 @@ final class ExcavatorTransportRenderer {
                         cameraDeltaX,
                         cameraDeltaY,
                         cameraDeltaZ,
-                        packedLight
+                        resolveRegionPackedLight(cached.region, level, origin, profiling)
                 );
-                profileTexturedSubmission(ExcavatorProfiler.Counter.TEXTURE_CUBES_EMITTED,
-                        transportPosition.x, transportPosition.y, transportPosition.z,
-                        cached.blockU0, cached.blockU1, cached.blockV0, cached.blockV1, packedLight, 12,
-                        rotatingCubeGeometry.southNormalX, 1.0F, rotatingCubeGeometry.southNormalZ);
             }
             ExcavatorProfiler.end(ExcavatorProfiler.TransportSubsection.BLOCK_CUBE_RENDERING, cubeProfile);
             return VISUAL_BLOCK_CUBE;
@@ -1874,7 +1662,7 @@ final class ExcavatorTransportRenderer {
 
         if (distanceSq >= smallMarkerDistanceSq) {
             if (emitGeometry) {
-                ExcavatorTransportMarkerRenderer.queueIndividualSmallMarkerReserved(
+                MarkerBatch.queueIndividualSmallMarker(
                         -cameraDeltaX, -cameraDeltaY, -cameraDeltaZ,
                         resolveLitTransportMarkerColor(cached, level, origin, profiling)
                 );
@@ -1882,17 +1670,10 @@ final class ExcavatorTransportRenderer {
             return VISUAL_ITEM_MARKER;
         }
 
-        if (profiling && emitGeometry) ExcavatorProfiler.increment(ExcavatorProfiler.Counter.TEXTURE_BLOCK_ATLAS_ITEM_CANDIDATES);
-        if (emitGeometry && ensureTransportAppearance(cached, level)) {
-            if (cached.itemTexture.blockAtlas()) {
-                int packedLight = resolveRegionPackedLight(cached.region, level, origin, profiling);
-                renderTexturedItemBillboard(basePose, consumer, cached.itemTexture,
-                        transportPosition.x, transportPosition.y, transportPosition.z, packedLight);
-                profileTexturedSubmission(ExcavatorProfiler.Counter.TEXTURE_BLOCK_ATLAS_ITEMS_EMITTED,
-                        transportPosition.x, transportPosition.y, transportPosition.z,
-                        cached.itemTexture.u0(), cached.itemTexture.u1(), cached.itemTexture.v0(), cached.itemTexture.v1(), packedLight, 4,
-                        itemBillboardGeometry.normalX, itemBillboardGeometry.normalY, itemBillboardGeometry.normalZ);
-            } else if (profiling) ExcavatorProfiler.increment(ExcavatorProfiler.Counter.TEXTURE_NONBLOCK_WRONG_ATLAS);
+        if (emitGeometry && ensureTransportAppearance(cached, level) && cached.itemTexture.blockAtlas()) {
+            renderTexturedItemBillboard(basePose, consumer, cached.itemTexture,
+                    transportPosition.x, transportPosition.y, transportPosition.z,
+                    resolveRegionPackedLight(cached.region, level, origin, profiling));
         }
         return VISUAL_ITEM_BILLBOARD;
     }
@@ -1963,12 +1744,7 @@ final class ExcavatorTransportRenderer {
         return values;
     }
 
-    /**
-     * Emits one camera-facing, rotating item sprite directly into the shared
-     * block/item atlas buffer. The camera basis and rotation are calculated once
-     * per block-entity render pass in RotatingBillboardGeometry, leaving only four vertex writes
-     * per non-block transport.
-     */
+    /** Emit four vertices per rotating item sprite; share the per-frame camera basis and rotation. */
     private void renderTexturedItemBillboard(
             PoseStack.Pose basePose,
             VertexConsumer consumer,
@@ -2031,9 +1807,7 @@ final class ExcavatorTransportRenderer {
         ensureTransformedBlockNormals(basePose);
         float h = rotatingCubeGeometry.halfSize;
 
-        // Pick exactly one face from the rotated South/North pair. Dotting the
-        // camera direction against the already-rotated face normal avoids any
-        // inverse-rotation or temporary vector allocation.
+        // Choose the visible South/North face using its rotated normal, without inverse rotation or allocation.
         float southDot = cameraDeltaX * rotatingCubeGeometry.southNormalX
                 + cameraDeltaZ * rotatingCubeGeometry.southNormalZ;
         if (southDot >= 0.0) {
@@ -2106,7 +1880,6 @@ final class ExcavatorTransportRenderer {
                 .setNormal(normalX, normalY, normalZ);
     }
 
-
     private void ensureTransformedBlockNormals(PoseStack.Pose basePose) {
         if (blockNormalsPrepared) return;
         blockNormalsPrepared = true;
@@ -2150,7 +1923,6 @@ final class ExcavatorTransportRenderer {
         frameCameraWorldX = cameraPosition.x;
         frameCameraWorldY = cameraPosition.y;
         frameCameraWorldZ = cameraPosition.z;
-
 
         var cameraLeft = camera.leftVector();
         var cameraUp = camera.upVector();
@@ -2218,8 +1990,7 @@ final class ExcavatorTransportRenderer {
 
         billboardDistanceSq = billboardDistance * billboardDistance;
 
-        // Start shrinking halfway through the block-billboard distance range.
-        // The interpolation itself uses squared distance, avoiding sqrt in the hot path.
+        // Start shrinking halfway through billboard range; use squared distance instead of sqrt.
         float blockBillboardShrinkStart = billboardDistance + (largeMarkerDistance - billboardDistance) * 0.50F;
         blockBillboardShrinkStartSq = blockBillboardShrinkStart * blockBillboardShrinkStart;
         float blockBillboardShrinkRangeSq = Math.max(0.0001F, largeMarkerDistance * largeMarkerDistance - blockBillboardShrinkStartSq);
@@ -2322,5 +2093,234 @@ final class ExcavatorTransportRenderer {
             cached.animationPhase = phase;
         }
         return phase;
+    }
+
+    private static final class MarkerBatch {
+        private static final RenderPipeline MARKER_PIPELINE = RenderPipeline.builder(RenderPipelines.DEBUG_FILLED_SNIPPET)
+                .withLocation(Identifier.fromNamespaceAndPath("laserexcavator", "pipeline/transport_markers"))
+                .withVertexFormat(DefaultVertexFormat.POSITION_COLOR, VertexFormat.Mode.QUADS)
+                .withColorTargetState(ColorTargetState.DEFAULT)
+                .withCull(false)
+                .withDepthStencilState(new DepthStencilState(CompareOp.LESS_THAN_OR_EQUAL, true))
+                .build();
+
+        private static final RenderType MARKER_RENDER_TYPE = RenderType.create("laser_excavator_transport_marker", RenderSetup.builder(MARKER_PIPELINE).createRenderSetup());
+
+        private static final int ALPHA = 255;
+
+        // Normalizes the small-marker area relative to the configured large-marker size.
+        private static final float QUAD_AREA_COMPENSATION = 0.70710677F;
+        private static final float INDIVIDUAL_SMALL_HALF_SIZE_FACTOR = 0.5625F * 1.45F * QUAD_AREA_COMPENSATION;
+        private static final float BATCHED_SMALL_HALF_SIZE_FACTOR = 0.5625F * 1.60F * QUAD_AREA_COMPENSATION;
+
+        private static float[] largeMarkerPositions = new float[256 * 3];
+        private static int[] largeMarkerColors = new int[256];
+        private static int largeMarkerCount;
+
+        private static float[] individualSmallMarkerPositions = new float[512 * 3];
+        private static int[] individualSmallMarkerColors = new int[512];
+        private static int individualSmallMarkerCount;
+
+        private static float[] batchedSmallMarkerPositions = new float[512 * 3];
+        private static int[] batchedSmallMarkerColors = new int[512];
+        private static int batchedSmallMarkerCount;
+
+        static void queueLargeMarker(
+                float cameraRelativeX, float cameraRelativeY, float cameraRelativeZ, int rgb
+        ) {
+            int index = largeMarkerCount;
+            ensureLargeMarkerCapacity(index + 1);
+            int base = index * 3;
+            largeMarkerPositions[base] = cameraRelativeX;
+            largeMarkerPositions[base + 1] = cameraRelativeY;
+            largeMarkerPositions[base + 2] = cameraRelativeZ;
+            largeMarkerColors[index] = rgb;
+            largeMarkerCount = index + 1;
+        }
+
+        static void queueIndividualSmallMarker(
+                float cameraRelativeX, float cameraRelativeY, float cameraRelativeZ, int rgb
+        ) {
+            int index = individualSmallMarkerCount;
+            ensureIndividualSmallMarkerCapacity(index + 1);
+            int base = index * 3;
+            individualSmallMarkerPositions[base] = cameraRelativeX;
+            individualSmallMarkerPositions[base + 1] = cameraRelativeY;
+            individualSmallMarkerPositions[base + 2] = cameraRelativeZ;
+            individualSmallMarkerColors[index] = rgb;
+            individualSmallMarkerCount = index + 1;
+        }
+
+        static void queueBatchedSmallMarker(
+                float cameraRelativeX, float cameraRelativeY, float cameraRelativeZ, int rgb
+        ) {
+            int index = batchedSmallMarkerCount;
+            ensureBatchedSmallMarkerCapacity(index + 1);
+            int base = index * 3;
+            batchedSmallMarkerPositions[base] = cameraRelativeX;
+            batchedSmallMarkerPositions[base + 1] = cameraRelativeY;
+            batchedSmallMarkerPositions[base + 2] = cameraRelativeZ;
+            batchedSmallMarkerColors[index] = rgb;
+            batchedSmallMarkerCount = index + 1;
+        }
+
+        public static void flush(RenderLevelStageEvent.AfterOpaqueFeatures event) {
+            // A disabled renderer discards any markers queued earlier in the frame.
+            if (LaserExcavatorClientConfig.isAllRenderingDisabled()) {
+                clear();
+                return;
+            }
+
+            int largeCount = largeMarkerCount;
+            int individualSmallCount = individualSmallMarkerCount;
+            int batchedSmallCount = batchedSmallMarkerCount;
+            int smallCount = individualSmallCount + batchedSmallCount;
+            if (largeCount == 0 && smallCount == 0) return;
+
+            boolean profiling = ExcavatorProfiler.isEnabled();
+            long totalProfile = ExcavatorProfiler.begin(profiling, ExcavatorProfiler.Section.TRANSPORT_MARKER_FRAME_RENDER);
+            try {
+                PoseStack poseStack = event.getPoseStack();
+                var camera = Minecraft.getInstance().gameRenderer.getMainCamera();
+                var left = camera.leftVector();
+                var up = camera.upVector();
+
+                float largeHalfSize = LaserExcavatorClientConfig.TRANSPORT_MARKER_HALF_SIZE.get().floatValue();
+                float individualHalfSize = largeHalfSize * INDIVIDUAL_SMALL_HALF_SIZE_FACTOR;
+                float batchedHalfSize = largeHalfSize * BATCHED_SMALL_HALF_SIZE_FACTOR;
+
+                float largeLx = left.x() * largeHalfSize;
+                float largeLy = left.y() * largeHalfSize;
+                float largeLz = left.z() * largeHalfSize;
+                float largeUx = up.x() * largeHalfSize;
+                float largeUy = up.y() * largeHalfSize;
+                float largeUz = up.z() * largeHalfSize;
+
+                float individualLx = left.x() * individualHalfSize;
+                float individualLy = left.y() * individualHalfSize;
+                float individualLz = left.z() * individualHalfSize;
+                float individualUx = up.x() * individualHalfSize;
+                float individualUy = up.y() * individualHalfSize;
+                float individualUz = up.z() * individualHalfSize;
+
+                float batchedLx = left.x() * batchedHalfSize;
+                float batchedLy = left.y() * batchedHalfSize;
+                float batchedLz = left.z() * batchedHalfSize;
+                float batchedUx = up.x() * batchedHalfSize;
+                float batchedUy = up.y() * batchedHalfSize;
+                float batchedUz = up.z() * batchedHalfSize;
+
+                MultiBufferSource.BufferSource buffers = Minecraft.getInstance().renderBuffers().bufferSource();
+                PoseStack.Pose pose = poseStack.last();
+                VertexConsumer consumer = buffers.getBuffer(MARKER_RENDER_TYPE);
+
+                if (largeCount > 0) {
+                    long largeProfile = ExcavatorProfiler.begin(profiling, ExcavatorProfiler.Section.LARGE_TRANSPORT_MARKER_RENDER);
+                    try {
+                        for (int i = 0, p = 0; i < largeCount; i++, p += 3) {
+                            emitQuad(consumer, pose, largeMarkerPositions[p], largeMarkerPositions[p + 1], largeMarkerPositions[p + 2],
+                                    largeLx, largeLy, largeLz, largeUx, largeUy, largeUz, largeMarkerColors[i]);
+                        }
+                    } finally {
+                        ExcavatorProfiler.end(ExcavatorProfiler.Section.LARGE_TRANSPORT_MARKER_RENDER, largeProfile);
+                    }
+                }
+
+                if (smallCount > 0) {
+                    long smallProfile = ExcavatorProfiler.begin(profiling, ExcavatorProfiler.Section.SMALL_TRANSPORT_MARKER_RENDER);
+                    try {
+                        for (int i = 0, p = 0; i < individualSmallCount; i++, p += 3) {
+                            emitQuad(consumer, pose, individualSmallMarkerPositions[p], individualSmallMarkerPositions[p + 1], individualSmallMarkerPositions[p + 2],
+                                    individualLx, individualLy, individualLz, individualUx, individualUy, individualUz, individualSmallMarkerColors[i]);
+                        }
+                        for (int i = 0, p = 0; i < batchedSmallCount; i++, p += 3) {
+                            emitQuad(consumer, pose, batchedSmallMarkerPositions[p], batchedSmallMarkerPositions[p + 1], batchedSmallMarkerPositions[p + 2],
+                                    batchedLx, batchedLy, batchedLz, batchedUx, batchedUy, batchedUz, batchedSmallMarkerColors[i]);
+                        }
+                    } finally {
+                        ExcavatorProfiler.end(ExcavatorProfiler.Section.SMALL_TRANSPORT_MARKER_RENDER, smallProfile);
+                    }
+                }
+
+                buffers.endBatch(MARKER_RENDER_TYPE);
+
+                if (profiling) {
+                    int total = largeCount + smallCount;
+                    ExcavatorProfiler.add(ExcavatorProfiler.Counter.TRANSPORT_MARKER_PRIMITIVES_EMITTED, total);
+                    ExcavatorProfiler.increment(ExcavatorProfiler.Counter.TRANSPORT_MARKER_BATCH_FLUSHES);
+                    ExcavatorProfiler.add(ExcavatorProfiler.Counter.LARGE_TRANSPORT_MARKERS_EMITTED, largeCount);
+                    ExcavatorProfiler.add(ExcavatorProfiler.Counter.SMALL_TRANSPORT_MARKERS_EMITTED, smallCount);
+                }
+            } finally {
+                clear();
+                ExcavatorProfiler.end(ExcavatorProfiler.Section.TRANSPORT_MARKER_FRAME_RENDER, totalProfile);
+            }
+        }
+
+        public static void clear() {
+            largeMarkerCount = 0;
+            individualSmallMarkerCount = 0;
+            batchedSmallMarkerCount = 0;
+        }
+
+        private static void emitQuad(
+                VertexConsumer consumer,
+                PoseStack.Pose pose,
+                float px,
+                float py,
+                float pz,
+                float lx,
+                float ly,
+                float lz,
+                float ux,
+                float uy,
+                float uz,
+                int rgb
+        ) {
+            int red = (rgb >>> 16) & 0xFF;
+            int green = (rgb >>> 8) & 0xFF;
+            int blue = rgb & 0xFF;
+            primitiveVertex(consumer, pose, px - lx - ux, py - ly - uy, pz - lz - uz, red, green, blue);
+            primitiveVertex(consumer, pose, px + lx - ux, py + ly - uy, pz + lz - uz, red, green, blue);
+            primitiveVertex(consumer, pose, px + lx + ux, py + ly + uy, pz + lz + uz, red, green, blue);
+            primitiveVertex(consumer, pose, px - lx + ux, py - ly + uy, pz - lz + uz, red, green, blue);
+        }
+
+        private static void primitiveVertex(
+                VertexConsumer consumer,
+                PoseStack.Pose pose,
+                float vx,
+                float vy,
+                float vz,
+                int red,
+                int green,
+                int blue
+        ) {
+            consumer.addVertex(pose, vx, vy, vz).setColor(red, green, blue, ALPHA);
+        }
+
+        private static void ensureLargeMarkerCapacity(int requiredMarkers) {
+            int required = requiredMarkers * 3;
+            if (required <= largeMarkerPositions.length) return;
+            int next = Math.max(required, largeMarkerPositions.length << 1);
+            largeMarkerPositions = Arrays.copyOf(largeMarkerPositions, next);
+            largeMarkerColors = Arrays.copyOf(largeMarkerColors, next / 3);
+        }
+
+        private static void ensureIndividualSmallMarkerCapacity(int requiredMarkers) {
+            int required = requiredMarkers * 3;
+            if (required <= individualSmallMarkerPositions.length) return;
+            int next = Math.max(required, individualSmallMarkerPositions.length << 1);
+            individualSmallMarkerPositions = Arrays.copyOf(individualSmallMarkerPositions, next);
+            individualSmallMarkerColors = Arrays.copyOf(individualSmallMarkerColors, next / 3);
+        }
+
+        private static void ensureBatchedSmallMarkerCapacity(int requiredMarkers) {
+            int required = requiredMarkers * 3;
+            if (required <= batchedSmallMarkerPositions.length) return;
+            int next = Math.max(required, batchedSmallMarkerPositions.length << 1);
+            batchedSmallMarkerPositions = Arrays.copyOf(batchedSmallMarkerPositions, next);
+            batchedSmallMarkerColors = Arrays.copyOf(batchedSmallMarkerColors, next / 3);
+        }
     }
 }

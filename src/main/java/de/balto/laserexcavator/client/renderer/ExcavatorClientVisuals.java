@@ -1,10 +1,14 @@
 package de.balto.laserexcavator.client.renderer;
 
 import de.balto.laserexcavator.LaserExcavator;
-import de.balto.laserexcavator.block.renderer.ExcavatorForceFieldRenderer;
+import de.balto.laserexcavator.block.blockentities.ExcavatorBlockEntity;
+import de.balto.laserexcavator.block.excavator.ExcavatorScanState;
+import de.balto.laserexcavator.block.renderer.ExcavatorRenderer;
 import de.balto.laserexcavator.config.LaserExcavatorClientConfig;
 import de.balto.laserexcavator.debug.ExcavatorProfiler;
-import de.balto.laserexcavator.network.excavator.ExcavatorVisualBatchPayload;
+import de.balto.laserexcavator.network.excavator.ExcavatorLaserBatchPayload;
+import de.balto.laserexcavator.network.excavator.ExcavatorTransportBatchPayload;
+import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.item.ItemStackRenderState;
@@ -18,7 +22,6 @@ import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.ItemDisplayContext;
 import net.minecraft.world.level.block.Block;
-import net.minecraft.world.level.block.VegetationBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.SubscribeEvent;
@@ -26,20 +29,14 @@ import net.neoforged.fml.common.EventBusSubscriber;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
 import net.neoforged.neoforge.client.event.TextureAtlasStitchedEvent;
 
-import java.util.AbstractList;
-import java.util.ArrayDeque;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
-import java.util.RandomAccess;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.Consumer;
-import java.util.function.ToLongFunction;
 
 /** Stores transient client visuals and precomputed render data. */
 @EventBusSubscriber(modid = LaserExcavator.MODID, value = Dist.CLIENT)
@@ -51,36 +48,29 @@ public final class ExcavatorClientVisuals {
 
     // Block/item singletons make identity lookup ideal for cached render data.
     private static final Map<Block, BlockCubeTexture> BLOCK_TEXTURE_CACHE = new IdentityHashMap<>();
+    private static final Map<Item, Boolean> BLOCK_ITEM_MODEL_CACHE = new IdentityHashMap<>();
     private static final Map<Item, Integer> ITEM_MARKER_COLOR_CACHE = new IdentityHashMap<>();
     private static final int DEFAULT_MARKER_RGB = 0x120D0A;
 
-    // The marker render type has no face normals/lightmap, so a raw texture average
-    // looks noticeably brighter than the corresponding rendered block. 0.80 is the
-    // representative Minecraft cube shade for the three faces normally visible at
-    // once: top (1.0), north/south (0.8), west/east (0.6). Items are only darkened
-    // slightly because their normal billboard rendering has no directional face shade.
+    // Markers lack face shading; darken block averages by 0.80 (visible face weights 1.0/0.8/0.6) and items
+    // slightly.
     private static final int BLOCK_MARKER_SHADE_PERCENT = 80;
     private static final int ITEM_MARKER_SHADE_PERCENT = 90;
 
     /**
-     * Network callbacks only append decoded payloads here. The client tick drains
-     * this queue once, avoiding thousands of Minecraft main-thread tasks per second.
+     * Network callbacks enqueue payloads; the client tick drains them in bulk instead of scheduling
+     * per-event tasks.
      */
-    private static final ConcurrentLinkedQueue<ExcavatorVisualBatchPayload> PENDING_VISUAL_BATCHES =
+    private static final ConcurrentLinkedQueue<CustomPacketPayload> PENDING_VISUAL_BATCHES =
             new ConcurrentLinkedQueue<>();
 
     private static final VisualSet EMPTY = new VisualSet(false);
-    private static final int MAX_RECYCLED_LASERS = 32_768;
-    private static final int MAX_RECYCLED_TRANSPORTS = 32_768;
-    private static final int MAX_PENDING_VISUAL_BATCHES = 1024;
-    private static final ArrayDeque<LaserVisual> LASER_POOL = new ArrayDeque<>();
-    private static final ArrayDeque<TransportVisual> TRANSPORT_POOL = new ArrayDeque<>();
+    private static final int MAX_PENDING_VISUAL_BATCHES = 2048;
     private static final AtomicInteger PENDING_VISUAL_BATCH_COUNT = new AtomicInteger();
-    // Reused only on the client thread when a wrapped ring needs expiry compaction.
-    private static Object[] pruneScratch = new Object[0];
     private static long nextTransportSequence = 1L;
     private static ClientLevel lastClientLevel;
     private static boolean lastTransportsEnabled = true;
+    private static boolean lastLasersEnabled = true;
 
     public static final class LaserVisual {
         private float localX;
@@ -90,7 +80,7 @@ public final class ExcavatorClientVisuals {
         private long endGameTime;
         private float invDurationTicks;
 
-        private LaserVisual init(
+        LaserVisual init(
                 float localX, float localBottomY, float localZ,
                 long startGameTime, long endGameTime, float invDurationTicks
         ) {
@@ -114,11 +104,7 @@ public final class ExcavatorClientVisuals {
     public record BlockCubeTexture(float u0, float u1, float v0, float v1, int markerRgb) {}
     public record ItemBillboardTexture(float u0, float u1, float v0, float v1, boolean blockAtlas) {}
 
-    /**
-     * Reusable precomputed transport slot. Lighting is deliberately absent here:
-     * the renderer resolves it lazily once per current-position spatial region, so
-     * marker-only transports perform no world-light query at all.
-     */
+    /** Reusable transport slot omits lighting; renderer samples per region only when needed. */
     public static final class TransportVisual {
         private long sequenceId;
         private long startGameTime;
@@ -139,7 +125,7 @@ public final class ExcavatorClientVisuals {
         private int fieldEndTicks;
         private int totalDurationTicks;
 
-        private TransportVisual init(
+        TransportVisual init(
                 long sequenceId, long startGameTime, boolean blockItem,
                 ItemStack visualStack,
                 float sourceX, float sourceY, float sourceZ, float fieldY,
@@ -186,180 +172,106 @@ public final class ExcavatorClientVisuals {
         public int liftEndTicks() { return liftEndTicks; }
         public int fieldEndTicks() { return fieldEndTicks; }
         public int totalDurationTicks() { return totalDurationTicks; }
+        void clearPooledReferences() { visualStack = ItemStack.EMPTY; }
     }
 
     public static final class VisualSet {
-        private final CappedRingList<LaserVisual> laserStorage;
-        private final CappedRingList<TransportVisual> transportStorage;
-        private final List<LaserVisual> laserView;
-        private final List<TransportVisual> transportView;
-        private final boolean mutable;
-        private long nextLaserExpiry = Long.MAX_VALUE;
-        private long nextTransportExpiry = Long.MAX_VALUE;
+        private final ExcavatorLaserStore laserStore;
+        private final ExcavatorTransportStore transportStore;
+        private final ExcavatorLaserManager laserManager;
+        private final ExcavatorTransportManager transportManager;
 
         private VisualSet(boolean mutable) {
-            this.mutable = mutable;
-            if (mutable) {
-                this.laserStorage = new CappedRingList<>(ExcavatorClientVisuals::recycleLaser);
-                this.transportStorage = new CappedRingList<>(ExcavatorClientVisuals::recycleTransport);
-                this.laserView = Collections.unmodifiableList(laserStorage);
-                this.transportView = Collections.unmodifiableList(transportStorage);
-            } else {
-                this.laserStorage = null;
-                this.transportStorage = null;
-                this.laserView = List.of();
-                this.transportView = List.of();
-            }
+            laserStore = new ExcavatorLaserStore(mutable);
+            transportStore = new ExcavatorTransportStore(mutable);
+            laserManager = new ExcavatorLaserManager(laserStore);
+            transportManager = new ExcavatorTransportManager(transportStore);
         }
 
         public List<LaserVisual> lasers() {
-            return laserView;
+            return laserStore.visuals();
+        }
+
+        public long laserRevision() {
+            return laserManager.revision();
         }
 
         public List<TransportVisual> transports() {
-            return transportView;
+            return transportStore.visuals();
+        }
+
+        public long transportRemovalRevision() {
+            return transportManager.removalRevision();
+        }
+
+        public long transportRemovalSequence(long revision) {
+            return transportManager.removalSequence(revision);
+        }
+
+        public long transportResetRevision() {
+            return transportManager.resetRevision();
         }
 
         public boolean hasAny() {
-            return !laserView.isEmpty() || !transportView.isEmpty();
+            return !laserStore.visuals().isEmpty() || !transportStore.visuals().isEmpty();
         }
 
-        private boolean addOrRefreshLaser(
-                float localX,
-                float localBottomY,
-                float localZ,
-                long startGameTime,
-                long endGameTime,
-                float invDurationTicks,
-                int maxSize,
-                IngestionStats stats
-        ) {
-            // A resumed powered shot may send another start for the same target.
-            // Coalesce it locally so client-specific laser lifetimes never create
-            // duplicate overlapping beams.
-            for (int i = 0, size = laserStorage.size(); i < size; i++) {
-                LaserVisual existing = laserStorage.get(i);
-                if (existing.localX() == localX
-                        && existing.localBottomY() == localBottomY
-                        && existing.localZ() == localZ) {
-                    existing.init(
-                            localX, localBottomY, localZ,
-                            startGameTime, endGameTime, invDurationTicks
-                    );
-                    nextLaserExpiry = Math.min(nextLaserExpiry, endGameTime);
-                    return false;
-                }
-            }
-
-            LaserVisual visual = acquireLaser(
-                    localX, localBottomY, localZ,
-                    startGameTime, endGameTime, invDurationTicks,
-                    stats
-            );
-            boolean evicted = laserStorage.addCapped(visual, maxSize);
-            nextLaserExpiry = Math.min(nextLaserExpiry, endGameTime);
-            return evicted;
+        private boolean addOrRefreshLaser(float localX, float localBottomY, float localZ,
+                                          long startGameTime, long endGameTime, float invDurationTicks,
+                                          int maxSize, IngestionStats stats) {
+            return laserManager.addOrRefresh(localX, localBottomY, localZ,
+                    startGameTime, endGameTime, invDurationTicks, maxSize, stats);
         }
 
         private boolean hasTransportCapacity(int maxSize) {
-            return transportStorage.size() < Math.max(1, maxSize);
+            return transportManager.hasCapacity(maxSize);
         }
 
         private boolean addTransport(TransportVisual visual, int maxSize) {
-            if (!transportStorage.addIfSpace(visual, maxSize)) {
-                recycleTransport(visual);
-                return false;
-            }
-            nextTransportExpiry = Math.min(
-                    nextTransportExpiry,
-                    visual.startGameTime() + visual.totalDurationTicks()
-            );
-            return true;
+            return transportManager.add(visual, maxSize);
         }
 
         private void prune(long gameTime) {
-            if (!mutable) return;
+            laserManager.prune(gameTime);
+            transportManager.prune(gameTime);
+        }
 
-            if (gameTime >= nextLaserExpiry) {
-                nextLaserExpiry = laserStorage.removeExpiredAndFindNext(
-                        gameTime,
-                        LaserVisual::endGameTime
-                );
-            }
-
-            if (gameTime >= nextTransportExpiry) {
-                nextTransportExpiry = transportStorage.removeExpiredAndFindNext(
-                        gameTime,
-                        transport -> transport.startGameTime() + transport.totalDurationTicks()
-                );
-            }
+        private void clearLasers() {
+            laserManager.clear();
         }
 
         private void clearTransports() {
-            if (!mutable) return;
-            transportStorage.clearAndRecycle();
-            nextTransportExpiry = Long.MAX_VALUE;
+            transportManager.clear();
         }
 
         private void clearAndRecycle() {
-            if (!mutable) return;
-            laserStorage.clearAndRecycle();
-            transportStorage.clearAndRecycle();
-            nextLaserExpiry = Long.MAX_VALUE;
-            nextTransportExpiry = Long.MAX_VALUE;
+            laserManager.clear();
+            transportManager.clear();
         }
-    }
-
-    private static LaserVisual acquireLaser(
-            float localX, float localBottomY, float localZ,
-            long startGameTime, long endGameTime, float invDurationTicks,
-            IngestionStats stats
-    ) {
-        LaserVisual visual = LASER_POOL.pollFirst();
-        if (visual == null) {
-            visual = new LaserVisual();
-            if (stats != null) stats.laserAllocations++;
-        } else if (stats != null) {
-            stats.laserPoolReuses++;
-        }
-        return visual.init(localX, localBottomY, localZ, startGameTime, endGameTime, invDurationTicks);
-    }
-
-    private static TransportVisual acquireTransport(IngestionStats stats) {
-        TransportVisual visual = TRANSPORT_POOL.pollFirst();
-        if (visual == null) {
-            visual = new TransportVisual();
-            if (stats != null) stats.transportAllocations++;
-        } else if (stats != null) {
-            stats.transportPoolReuses++;
-        }
-        return visual;
-    }
-
-    private static void recycleLaser(LaserVisual visual) {
-        if (visual == null || LASER_POOL.size() >= MAX_RECYCLED_LASERS) return;
-        LASER_POOL.addFirst(visual);
-    }
-
-    private static void recycleTransport(TransportVisual visual) {
-        if (visual == null || TRANSPORT_POOL.size() >= MAX_RECYCLED_TRANSPORTS) return;
-        visual.visualStack = ItemStack.EMPTY;
-        TRANSPORT_POOL.addFirst(visual);
     }
 
     private static void clearAllVisualSets() {
-        for (Map<BlockPos, VisualSet> levelMap : BY_LEVEL.values()) {
-            for (VisualSet set : levelMap.values()) set.clearAndRecycle();
+        for (Map.Entry<ClientLevel, Map<BlockPos, VisualSet>> levelEntry : BY_LEVEL.entrySet()) {
+            ClientLevel level = levelEntry.getKey();
+            for (Map.Entry<BlockPos, VisualSet> entry : levelEntry.getValue().entrySet()) {
+                entry.getValue().clearAndRecycle();
+                ExcavatorForceFieldManager.onVisualActivityChanged(level, entry.getKey(), false);
+            }
         }
         BY_LEVEL.clear();
     }
 
-    /**
-     * Called directly from the network payload callback. No Minecraft/client state
-     * is touched here, so this is safe on the networking thread.
-     */
-    public static void enqueueVisualBatch(ExcavatorVisualBatchPayload payload) {
-        if (payload.eventCount() == 0) return;
+    /** Network-thread callback; never accesses Minecraft client state. */
+    public static void enqueueLaserBatch(ExcavatorLaserBatchPayload payload) {
+        enqueueVisualBatch(payload, payload.eventCount(), payload.groupCount());
+    }
+
+    public static void enqueueTransportBatch(ExcavatorTransportBatchPayload payload) {
+        enqueueVisualBatch(payload, payload.eventCount(), payload.groupCount());
+    }
+
+    private static void enqueueVisualBatch(CustomPacketPayload payload, int eventCount, int groupCount) {
+        if (eventCount == 0) return;
         synchronized (PENDING_VISUAL_BATCHES) {
             if (PENDING_VISUAL_BATCH_COUNT.get() == MAX_PENDING_VISUAL_BATCHES) {
                 PENDING_VISUAL_BATCHES.poll();
@@ -368,22 +280,14 @@ public final class ExcavatorClientVisuals {
             PENDING_VISUAL_BATCHES.add(payload);
             PENDING_VISUAL_BATCH_COUNT.incrementAndGet();
         }
-
         if (ExcavatorProfiler.isEnabled()) {
             ExcavatorProfiler.increment(ExcavatorProfiler.Counter.CLIENT_VISUAL_PAYLOADS_RECEIVED);
-            ExcavatorProfiler.add(ExcavatorProfiler.Counter.CLIENT_VISUAL_EVENTS_RECEIVED, payload.eventCount());
-            ExcavatorProfiler.add(
-                    ExcavatorProfiler.Counter.CLIENT_VISUAL_GROUPS_RECEIVED,
-                    payload.groupCount()
-            );
+            ExcavatorProfiler.add(ExcavatorProfiler.Counter.CLIENT_VISUAL_EVENTS_RECEIVED, eventCount);
+            ExcavatorProfiler.add(ExcavatorProfiler.Counter.CLIENT_VISUAL_GROUPS_RECEIVED, groupCount);
         }
     }
 
-    /**
-     * Creates an isolated mutable visual set for client-only transport benchmarks.
-     * It uses the same pooled TransportVisual lifecycle as network-backed sets but
-     * is deliberately not inserted into the world-position visual map.
-     */
+    /** Create an isolated visual set for synthetic tests without registering it in the world visual map. */
     public static VisualSet createSyntheticVisualSet() {
         return new VisualSet(true);
     }
@@ -474,6 +378,9 @@ public final class ExcavatorClientVisuals {
         if (levelMap.isEmpty()) {
             BY_LEVEL.remove(level);
         }
+        if (removed != null) {
+            ExcavatorForceFieldManager.onVisualActivityChanged(level, excavatorPos, false);
+        }
     }
 
     @SubscribeEvent
@@ -483,27 +390,55 @@ public final class ExcavatorClientVisuals {
             clearPendingNetworkVisuals();
             clearAllVisualSets();
             if (lastClientLevel != null) {
-                ExcavatorForceFieldRenderer.clearCachedTransportStates();
+                ExcavatorRenderer.clearCachedTransportStates();
+                ExcavatorLaserStore.clearPool();
+                ExcavatorTransportStore.clearPool();
             }
             lastClientLevel = null;
             return;
         }
 
-        // Clear queued visuals whenever the client changes levels.
         if (lastClientLevel != null && lastClientLevel != level) {
             clearPendingNetworkVisuals();
             clearAllVisualSets();
-            ExcavatorForceFieldRenderer.clearCachedTransportStates();
+            ExcavatorRenderer.clearCachedTransportStates();
+            ExcavatorLaserStore.clearPool();
+            ExcavatorTransportStore.clearPool();
         }
         lastClientLevel = level;
+
         boolean transportsEnabled = LaserExcavatorClientConfig.TRANSPORTS_ENABLED.get();
         if (lastTransportsEnabled && !transportsEnabled) {
             Map<BlockPos, VisualSet> sets = BY_LEVEL.get(level);
-            if (sets != null) for (VisualSet set : sets.values()) set.clearTransports();
-            TRANSPORT_POOL.clear();
-            ExcavatorForceFieldRenderer.clearCachedTransportStates();
+            if (sets != null) {
+                for (Map.Entry<BlockPos, VisualSet> entry : sets.entrySet()) {
+                    VisualSet set = entry.getValue();
+                    set.clearTransports();
+                    if (!set.hasAny()) {
+                        ExcavatorForceFieldManager.onVisualActivityChanged(level, entry.getKey(), false);
+                    }
+                }
+            }
+            ExcavatorTransportStore.clearPool();
+            ExcavatorRenderer.clearCachedTransportStates();
         }
         lastTransportsEnabled = transportsEnabled;
+
+        boolean lasersEnabled = LaserExcavatorClientConfig.LASERS_ENABLED.get();
+        if (lastLasersEnabled && !lasersEnabled) {
+            Map<BlockPos, VisualSet> sets = BY_LEVEL.get(level);
+            if (sets != null) {
+                for (Map.Entry<BlockPos, VisualSet> entry : sets.entrySet()) {
+                    VisualSet set = entry.getValue();
+                    set.clearLasers();
+                    if (!set.hasAny()) {
+                        ExcavatorForceFieldManager.onVisualActivityChanged(level, entry.getKey(), false);
+                    }
+                }
+            }
+            ExcavatorLaserStore.clearPool();
+        }
+        lastLasersEnabled = lasersEnabled;
 
         drainPendingVisualBatches(level);
 
@@ -513,17 +448,26 @@ public final class ExcavatorClientVisuals {
         long gameTime = level.getGameTime();
         Iterator<Map.Entry<BlockPos, VisualSet>> iterator = levelMap.entrySet().iterator();
         while (iterator.hasNext()) {
-            VisualSet set = iterator.next().getValue();
+            Map.Entry<BlockPos, VisualSet> entry = iterator.next();
+            VisualSet set = entry.getValue();
             set.prune(gameTime);
             if (!set.hasAny()) {
                 set.clearAndRecycle();
                 iterator.remove();
+                ExcavatorForceFieldManager.onVisualActivityChanged(level, entry.getKey(), false);
             }
         }
 
         if (levelMap.isEmpty()) {
             BY_LEVEL.remove(level);
         }
+    }
+
+    private static boolean shouldSuppressVisuals(ClientLevel level, BlockPos excavatorPos) {
+        if (!level.hasChunkAt(excavatorPos)) return false;
+        if (!(level.getBlockEntity(excavatorPos) instanceof ExcavatorBlockEntity blockEntity)) return false;
+        ExcavatorScanState state = blockEntity.getScanState();
+        return state == ExcavatorScanState.IDLE || state == ExcavatorScanState.SCANNING;
     }
 
     private static void drainPendingVisualBatches(ClientLevel level) {
@@ -548,7 +492,7 @@ public final class ExcavatorClientVisuals {
                 ? Long.MAX_VALUE
                 : System.nanoTime() + (long) budgetMicros * 1_000L;
 
-        ExcavatorVisualBatchPayload payload;
+        CustomPacketPayload payload;
         while (true) {
             synchronized (PENDING_VISUAL_BATCHES) {
                 payload = PENDING_VISUAL_BATCHES.poll();
@@ -557,96 +501,99 @@ public final class ExcavatorClientVisuals {
             }
             stats.payloadsDrained++;
 
-            long payloadServerGameTime = payload.serverGameTime();
-            int groupCount = payload.groupCount();
-            for (int groupIndex = 0; groupIndex < groupCount; groupIndex++) {
-                stats.groupsDrained++;
-                BlockPos excavatorPos = payload.excavatorPos(groupIndex);
-                VisualSet set = levelMap == null ? null : levelMap.get(excavatorPos);
-
-                int laserStart = payload.groupLaserStart(groupIndex);
-                int laserEnd = laserStart + payload.groupLaserCount(groupIndex);
-                for (int laserIndex = laserStart; laserIndex < laserEnd; laserIndex++) {
-                    stats.eventsDrained++;
-                    long startGameTime = payloadServerGameTime - payload.laserAgeTicks(laserIndex);
-                    int duration = Math.max(1, LaserExcavatorClientConfig.LASER_VISUAL_DURATION_TICKS.get());
-                    long endGameTime = startGameTime + duration;
-                    if (gameTime >= endGameTime) {
-                        stats.expiredBeforeMaterialization++;
-                        continue;
-                    }
-
-                    if (set == null) {
-                        if (levelMap == null) {
-                            levelMap = BY_LEVEL.computeIfAbsent(level, ignored -> new HashMap<>());
+            if (payload instanceof ExcavatorLaserBatchPayload lasers) {
+                if (LaserExcavatorClientConfig.LASERS_ENABLED.get()) {
+                    long payloadServerGameTime = lasers.serverGameTime();
+                    for (int groupIndex = 0; groupIndex < lasers.groupCount(); groupIndex++) {
+                        stats.groupsDrained++;
+                        BlockPos excavatorPos = lasers.excavatorPos(groupIndex);
+                        VisualSet set = levelMap == null ? null : levelMap.get(excavatorPos);
+                        if (set == null && shouldSuppressVisuals(level, excavatorPos)) {
+                            stats.eventsDrained += lasers.groupLaserCount(groupIndex);
+                            continue;
                         }
-                        set = levelMap.computeIfAbsent(excavatorPos.immutable(), ignored -> new VisualSet(true));
-                    }
-
-                    boolean evicted = set.addOrRefreshLaser(
-                            payload.laserDeltaX(laserIndex) + 0.5F,
-                            payload.laserDeltaY(laserIndex) + 0.45F,
-                            payload.laserDeltaZ(laserIndex) + 0.5F,
-                            startGameTime,
-                            endGameTime,
-                            1.0F / duration,
-                            maxLasers,
-                            stats
-                    );
-                    if (evicted) stats.ringEvictions++;
-                    stats.lasersMaterialized++;
-                }
-
-                int transportStartIndex = payload.groupTransportStart(groupIndex);
-                int transportEnd = transportStartIndex + payload.groupTransportCount(groupIndex);
-                if (transportsEnabled && transportStartIndex < transportEnd) {
-                    long transportStart = profiling ? System.nanoTime() : 0L;
-                    for (int transportIndex = transportStartIndex; transportIndex < transportEnd; transportIndex++) {
-                        stats.eventsDrained++;
-
-                        if (set != null && !set.hasTransportCapacity(maxTransports)) {
-                            set.prune(gameTime);
-                            if (!set.hasTransportCapacity(maxTransports)) {
-                                stats.transportLimitRejections++;
+                        boolean hadVisuals = set != null && set.hasAny();
+                        int laserStart = lasers.groupLaserStart(groupIndex);
+                        int laserEnd = laserStart + lasers.groupLaserCount(groupIndex);
+                        for (int laserIndex = laserStart; laserIndex < laserEnd; laserIndex++) {
+                            stats.eventsDrained++;
+                            long startGameTime = payloadServerGameTime - lasers.laserAgeTicks(laserIndex);
+                            int duration = Math.max(1, LaserExcavatorClientConfig.LASER_VISUAL_DURATION_TICKS.get());
+                            long endGameTime = startGameTime + duration;
+                            if (gameTime >= endGameTime) {
+                                stats.expiredBeforeMaterialization++;
                                 continue;
                             }
-                        }
-
-                        long startGameTime = payloadServerGameTime - payload.transportAgeTicks(transportIndex);
-                        TransportVisual visual = prepareTransport(
-                                level,
-                                payload.transportDeltaX(transportIndex),
-                                payload.transportDeltaY(transportIndex),
-                                payload.transportDeltaZ(transportIndex),
-                                payload.transportStack(transportIndex),
-                                payload.transportDurationTicks(transportIndex),
-                                payload.transportForceFieldYOffset(transportIndex),
-                                startGameTime,
-                                gameTime,
-                                stats
-                        );
-                        if (visual == null) continue;
-
-                        if (set == null) {
-                            if (levelMap == null) {
-                                levelMap = BY_LEVEL.computeIfAbsent(level, ignored -> new HashMap<>());
+                            if (set == null) {
+                                if (levelMap == null) levelMap = BY_LEVEL.computeIfAbsent(level, ignored -> new HashMap<>());
+                                set = levelMap.computeIfAbsent(excavatorPos.immutable(), ignored -> new VisualSet(true));
                             }
-                            set = levelMap.computeIfAbsent(excavatorPos.immutable(), ignored -> new VisualSet(true));
+                            boolean evicted = set.addOrRefreshLaser(
+                                    lasers.laserDeltaX(laserIndex) + 0.5F,
+                                    lasers.laserDeltaY(laserIndex) + 0.45F,
+                                    lasers.laserDeltaZ(laserIndex) + 0.5F,
+                                    startGameTime, endGameTime, 1.0F / duration, maxLasers, stats);
+                            if (evicted) stats.ringEvictions++;
+                            stats.lasersMaterialized++;
                         }
-
-                        if (set.addTransport(visual, maxTransports)) {
-                            stats.transportsMaterialized++;
-                        } else {
-                            stats.transportLimitRejections++;
+                        if (!hadVisuals && set != null && set.hasAny()) {
+                            ExcavatorForceFieldManager.onVisualActivityChanged(level, excavatorPos, true);
                         }
                     }
-                    if (profiling) transportPreparationNanos += System.nanoTime() - transportStart;
+                }
+            } else if (payload instanceof ExcavatorTransportBatchPayload transports) {
+                if (transportsEnabled) {
+                    long payloadServerGameTime = transports.serverGameTime();
+                    for (int groupIndex = 0; groupIndex < transports.groupCount(); groupIndex++) {
+                        stats.groupsDrained++;
+                        BlockPos excavatorPos = transports.excavatorPos(groupIndex);
+                        VisualSet set = levelMap == null ? null : levelMap.get(excavatorPos);
+                        if (set == null && shouldSuppressVisuals(level, excavatorPos)) {
+                            stats.eventsDrained += transports.groupTransportCount(groupIndex);
+                            continue;
+                        }
+                        boolean hadVisuals = set != null && set.hasAny();
+                        int transportStart = transports.groupTransportStart(groupIndex);
+                        int transportEnd = transportStart + transports.groupTransportCount(groupIndex);
+                        if (transportStart < transportEnd) {
+                            long transportPreparationStart = profiling ? System.nanoTime() : 0L;
+                            for (int index = transportStart; index < transportEnd; index++) {
+                                stats.eventsDrained++;
+                                if (set != null && !set.hasTransportCapacity(maxTransports)) {
+                                    set.prune(gameTime);
+                                    if (!set.hasTransportCapacity(maxTransports)) {
+                                        stats.transportLimitRejections++;
+                                        continue;
+                                    }
+                                }
+                                long startGameTime = payloadServerGameTime - transports.transportAgeTicks(index);
+                                TransportVisual visual = prepareTransport(
+                                        level,
+                                        transports.transportDeltaX(index),
+                                        transports.transportDeltaY(index),
+                                        transports.transportDeltaZ(index),
+                                        transports.transportStack(index),
+                                        transports.transportDurationTicks(index),
+                                        transports.transportForceFieldYOffset(index),
+                                        startGameTime, gameTime, stats);
+                                if (visual == null) continue;
+                                if (set == null) {
+                                    if (levelMap == null) levelMap = BY_LEVEL.computeIfAbsent(level, ignored -> new HashMap<>());
+                                    set = levelMap.computeIfAbsent(excavatorPos.immutable(), ignored -> new VisualSet(true));
+                                }
+                                if (set.addTransport(visual, maxTransports)) stats.transportsMaterialized++;
+                                else stats.transportLimitRejections++;
+                            }
+                            if (profiling) transportPreparationNanos += System.nanoTime() - transportPreparationStart;
+                        }
+                        if (!hadVisuals && set != null && set.hasAny()) {
+                            ExcavatorForceFieldManager.onVisualActivityChanged(level, excavatorPos, true);
+                        }
+                    }
                 }
             }
 
-            // Finish the current compact payload atomically, then yield to the next
-            // client tick once the configured wall-clock budget is consumed. Event
-            // timestamps make deferred payloads join their animations at the proper age.
+            // Drain complete payloads until the tick budget is reached; timestamps preserve animation age.
             if (deadlineNanos != Long.MAX_VALUE
                     && !PENDING_VISUAL_BATCHES.isEmpty()
                     && System.nanoTime() >= deadlineNanos) {
@@ -740,12 +687,10 @@ public final class ExcavatorClientVisuals {
             return null;
         }
 
-        boolean isBlockItem = visualStack.getItem() instanceof BlockItem blockItem
-                && !(blockItem.getBlock() instanceof VegetationBlock);
+        boolean isBlockItem = hasThreeDimensionalBlockModel(visualStack, level, (int) nextTransportSequence);
 
-        // Texture/model data and region lighting are resolved lazily only when the
-        // renderer selects a textured cube or billboard representation.
-        return acquireTransport(stats).init(
+        // Resolve textures and region lighting lazily for textured cube/billboard representations.
+        return ExcavatorTransportStore.acquire(stats).init(
                 nextTransportSequence++,
                 serverStartGameTime,
                 isBlockItem,
@@ -795,19 +740,12 @@ public final class ExcavatorClientVisuals {
         return resolved;
     }
 
-    /**
-     * Returns the cached average texture color used by the opaque transport markers.
-     * Blocks reuse the existing block render-data cache, so after the first occurrence
-     * this is only an identity-map lookup.
-     */
+    /** Cache block marker colors in the block render-data identity map. */
     public static int resolveBlockMarkerColor(BlockItem blockItem) {
         return resolveBlockTexture(blockItem).markerRgb();
     }
 
-    /**
-     * Non-block item marker colors are cached by item singleton. This intentionally
-     * favors the very cheap steady-state path used by distant marker rendering.
-     */
+    /** Cache non-block marker colors by item singleton. */
     public static int resolveItemMarkerColor(ItemStack stack, ClientLevel level, int seed) {
         if (stack.isEmpty()) return DEFAULT_MARKER_RGB;
 
@@ -821,11 +759,7 @@ public final class ExcavatorClientVisuals {
         return resolved;
     }
 
-    /**
-     * Calculates an alpha-weighted average of the sprite's first frame. Vanilla 16x16
-     * sprites are averaged exactly; larger resource-pack textures are sampled on at most
-     * a 16x16 grid so the one-time cache miss remains bounded and cheap.
-     */
+    /** Alpha-weight first-frame sprite colors, sampling resource-pack textures on at most a 16x16 grid. */
     private static int averageSpriteRgb(TextureAtlasSprite sprite) {
         int width = Math.max(1, sprite.contents().width());
         int height = Math.max(1, sprite.contents().height());
@@ -859,16 +793,28 @@ public final class ExcavatorClientVisuals {
         return (r << 16) | (g << 8) | b;
     }
 
-    /**
-     * Pre-bakes a tiny amount of the shading that normal block/item rendering would
-     * otherwise contribute. This runs only on a cache miss; marker rendering still
-     * uses one cached packed RGB int per marker.
-     */
+    /** Cache marker shading once; drawing reads one packed RGB integer. */
     private static int shadeMarkerRgb(int rgb, int shadePercent) {
         int r = ((rgb >>> 16) & 0xFF) * shadePercent / 100;
         int g = ((rgb >>> 8) & 0xFF) * shadePercent / 100;
         int b = (rgb & 0xFF) * shadePercent / 100;
         return (r << 16) | (g << 8) | b;
+    }
+
+    private static boolean hasThreeDimensionalBlockModel(ItemStack stack, ClientLevel level, int seed) {
+        if (!(stack.getItem() instanceof BlockItem)) return false;
+        boolean cacheable = stack.isComponentsPatchEmpty();
+        if (cacheable) {
+            Boolean cached = BLOCK_ITEM_MODEL_CACHE.get(stack.getItem());
+            if (cached != null) return cached;
+        }
+        ItemStackRenderState state = new ItemStackRenderState();
+        Minecraft.getInstance().getItemModelResolver().updateForTopItem(
+                state, stack, ItemDisplayContext.NONE, level, null, seed);
+        boolean blockModel = !state.isEmpty()
+                && state.getModelBoundingBox().getZsize() > (1.0D / 16.0D + 1.0E-6D);
+        if (cacheable && !state.isAnimated()) BLOCK_ITEM_MODEL_CACHE.put(stack.getItem(), blockModel);
+        return blockModel;
     }
 
     // Only the particle sprite from the item render state is needed for transport visuals.
@@ -909,10 +855,11 @@ public final class ExcavatorClientVisuals {
             if (!TextureAtlas.LOCATION_BLOCKS.equals(event.getAtlas().location())
                     && !TextureAtlas.LOCATION_ITEMS.equals(event.getAtlas().location())) return;
             BLOCK_TEXTURE_CACHE.clear();
+            BLOCK_ITEM_MODEL_CACHE.clear();
             ITEM_MARKER_COLOR_CACHE.clear();
             clearAllVisualSets();
             clearPendingNetworkVisuals();
-            ExcavatorForceFieldRenderer.clearCachedTransportStates();
+            ExcavatorRenderer.clearCachedTransportStates();
         }
     }
 
@@ -944,7 +891,7 @@ public final class ExcavatorClientVisuals {
     }
 
     /** Per-drain local counters; published to LongAdders only once after the bulk pass. */
-    private static final class IngestionStats {
+    static final class IngestionStats {
         long payloadsDrained;
         long groupsDrained;
         long eventsDrained;
@@ -959,161 +906,5 @@ public final class ExcavatorClientVisuals {
         long transportPoolReuses;
         long laserAllocations;
         long transportAllocations;
-    }
-
-
-    private static void ensurePruneScratch(int required) {
-        if (pruneScratch.length >= required) return;
-        int capacity = Math.max(16, pruneScratch.length);
-        while (capacity < required) capacity <<= 1;
-        pruneScratch = new Object[capacity];
-    }
-
-    /**
-     * Array-backed circular list with O(1) capped insertion. Callers can either
-     * evict the oldest entry or reject a new entry when the configured limit is full.
-     */
-    private static final class CappedRingList<T> extends AbstractList<T> implements RandomAccess {
-        private final Consumer<T> recycler;
-        private Object[] elements = new Object[16];
-        private int head;
-        private int size;
-
-        private CappedRingList(Consumer<T> recycler) {
-            this.recycler = recycler;
-        }
-
-        @Override
-        public T get(int index) {
-            if (index < 0 || index >= size) throw new IndexOutOfBoundsException(index);
-            @SuppressWarnings("unchecked")
-            T value = (T) elements[(head + index) & (elements.length - 1)];
-            return value;
-        }
-
-        @Override
-        public int size() {
-            return size;
-        }
-
-        private boolean addCapped(T value, int requestedMaxSize) {
-            int maxSize = Math.max(1, requestedMaxSize);
-            boolean evicted = false;
-
-            if (size >= maxSize) {
-                int removeCount = size - maxSize + 1;
-                for (int i = 0; i < removeCount; i++) {
-                    @SuppressWarnings("unchecked")
-                    T removed = (T) elements[head];
-                    elements[head] = null;
-                    head = (head + 1) & (elements.length - 1);
-                    size--;
-                    recycler.accept(removed);
-                }
-                evicted = true;
-            }
-
-            ensureCapacity(Math.min(maxSize, size + 1));
-            int tail = (head + size) & (elements.length - 1);
-            elements[tail] = value;
-            size++;
-            modCount++;
-            return evicted;
-        }
-
-        private boolean addIfSpace(T value, int requestedMaxSize) {
-            int maxSize = Math.max(1, requestedMaxSize);
-            if (size >= maxSize) return false;
-
-            ensureCapacity(Math.min(maxSize, size + 1));
-            int tail = (head + size) & (elements.length - 1);
-            elements[tail] = value;
-            size++;
-            modCount++;
-            return true;
-        }
-
-        /**
-         * Removes all entries whose end time is <= gameTime in one stable compaction
-         * pass and returns the next earliest end time.
-         */
-        private long removeExpiredAndFindNext(long gameTime, ToLongFunction<T> endTime) {
-            if (size == 0) return Long.MAX_VALUE;
-
-            int oldSize = size;
-            int write = 0;
-            long nextExpiry = Long.MAX_VALUE;
-
-            if (head == 0) {
-                // The common non-wrapped case can compact directly in-place.
-                for (int read = 0; read < oldSize; read++) {
-                    @SuppressWarnings("unchecked")
-                    T value = (T) elements[read];
-                    long end = endTime.applyAsLong(value);
-                    if (gameTime >= end) {
-                        recycler.accept(value);
-                        continue;
-                    }
-                    elements[write++] = value;
-                    if (end < nextExpiry) nextExpiry = end;
-                }
-                for (int i = write; i < oldSize; i++) elements[i] = null;
-            } else {
-                // A wrapped ring cannot safely compact into itself because writes can
-                // overwrite unread entries. Reuse one shared client-thread scratch array
-                // instead of allocating a new array for every excavator/tick.
-                ensurePruneScratch(oldSize);
-                for (int read = 0; read < oldSize; read++) {
-                    T value = get(read);
-                    long end = endTime.applyAsLong(value);
-                    if (gameTime >= end) {
-                        recycler.accept(value);
-                        continue;
-                    }
-                    pruneScratch[write++] = value;
-                    if (end < nextExpiry) nextExpiry = end;
-                }
-                for (int i = 0; i < oldSize; i++) {
-                    elements[(head + i) & (elements.length - 1)] = null;
-                }
-                System.arraycopy(pruneScratch, 0, elements, 0, write);
-                for (int i = 0; i < write; i++) pruneScratch[i] = null;
-                head = 0;
-            }
-
-            if (write != oldSize) modCount++;
-            size = write;
-            return nextExpiry;
-        }
-
-        private void clearAndRecycle() {
-            for (int i = 0; i < size; i++) {
-                int index = (head + i) & (elements.length - 1);
-                @SuppressWarnings("unchecked")
-                T value = (T) elements[index];
-                elements[index] = null;
-                recycler.accept(value);
-            }
-            if (size > 0) modCount++;
-            head = 0;
-            size = 0;
-        }
-
-        private void ensureCapacity(int required) {
-            if (required <= elements.length) return;
-
-            int newCapacity = elements.length;
-            while (newCapacity < required) {
-                newCapacity = Math.max(newCapacity + 1, newCapacity << 1);
-            }
-
-            Object[] grown = new Object[newCapacity];
-            for (int i = 0; i < size; i++) {
-                grown[i] = get(i);
-            }
-            elements = grown;
-            head = 0;
-            modCount++;
-        }
     }
 }

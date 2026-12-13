@@ -1,15 +1,20 @@
 package de.balto.laserexcavator.commands;
 
+import de.balto.laserexcavator.LaserExcavator;
 import de.balto.laserexcavator.config.LaserExcavatorConfig;
 import de.balto.laserexcavator.config.LaserExcavatorConfig.NetworkDebugMode;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.network.chat.Component;
+import net.neoforged.bus.api.SubscribeEvent;
+import net.neoforged.fml.common.EventBusSubscriber;
 import net.neoforged.neoforge.event.RegisterCommandsEvent;
 
+@EventBusSubscriber(modid = LaserExcavator.MODID)
 public final class ExcavatorNetworkDebugCommands {
     private ExcavatorNetworkDebugCommands() {}
 
+    @SubscribeEvent
     public static void register(RegisterCommandsEvent event) {
         event.getDispatcher().register(
                 Commands.literal("excavatornetworkdebug")

@@ -11,7 +11,6 @@ import net.neoforged.neoforge.items.ItemStackHandler;
 
 import java.util.function.Supplier;
 
-/** Furnace-fuel slot and fuel-to-FE conversion. */
 public final class ExcavatorFuelManager {
     private static final String TAG_FUEL_INVENTORY = "FuelInventory";
     private static final String TAG_BURN_TICKS_REMAINING = "FuelBurnTicksRemaining";

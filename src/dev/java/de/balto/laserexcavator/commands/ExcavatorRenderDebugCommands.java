@@ -63,8 +63,12 @@ public final class ExcavatorRenderDebugCommands {
                         .executes(context -> reportBlock(context.getSource()))
                         .then(Commands.literal("normal")
                                 .executes(context -> setBlock(context.getSource(), BlockUpdateDebugMode.NORMAL)))
+                        .then(Commands.literal("direct_light")
+                                .executes(context -> setBlock(context.getSource(), BlockUpdateDebugMode.DIRECT_LIGHT)))
                         .then(Commands.literal("no_remesh")
                                 .executes(context -> setBlock(context.getSource(), BlockUpdateDebugMode.NO_REMESH)))
+                        .then(Commands.literal("no_light")
+                                .executes(context -> setBlock(context.getSource(), BlockUpdateDebugMode.NO_LIGHT)))
                         .then(Commands.literal("no_block_sync")
                                 .executes(context -> setBlock(context.getSource(), BlockUpdateDebugMode.NO_BLOCK_SYNC)))
                         .then(Commands.literal("config")
@@ -116,6 +120,8 @@ public final class ExcavatorRenderDebugCommands {
         LaserExcavatorClientConfig.setBlockUpdateDebugModeOverride(mode);
         String warning = mode == BlockUpdateDebugMode.NO_BLOCK_SYNC
                 ? " (reload/re-enter chunks after this diagnostic; skipped block states cannot be reconstructed locally)"
+                : mode == BlockUpdateDebugMode.NO_LIGHT
+                ? " (client lighting will be stale; reload affected chunks after testing)"
                 : "";
         source.sendSuccess(
                 () -> Component.literal("Excavator block-update debug mode: " + mode.name() + warning),

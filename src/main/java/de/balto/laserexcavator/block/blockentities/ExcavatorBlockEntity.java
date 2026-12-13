@@ -12,14 +12,23 @@ import de.balto.laserexcavator.block.excavator.ExcavatorDeliveryManager;
 import de.balto.laserexcavator.block.excavator.ExcavatorEnergyStorage;
 import de.balto.laserexcavator.block.excavator.ExcavatorFuelManager;
 import de.balto.laserexcavator.block.excavator.ExcavatorColumnState;
+import de.balto.laserexcavator.block.excavator.ExcavatorExcavationPattern;
+import de.balto.laserexcavator.block.excavator.ExcavatorLayerTargetQueue;
 import de.balto.laserexcavator.block.excavator.ExcavatorUpgradeManager;
 import de.balto.laserexcavator.block.excavator.ExcavatorBlock;
 import de.balto.laserexcavator.block.excavator.ExcavatorBlockSyncBatcher;
 import de.balto.laserexcavator.block.excavator.ExcavatorScanState;
+import de.balto.laserexcavator.client.renderer.ExcavatorForceFieldManager;
+import de.balto.laserexcavator.client.renderer.ExcavatorForceFieldStore;
 import de.balto.laserexcavator.block.excavator.ExcavatorSolarManager;
 import de.balto.laserexcavator.block.excavator.ExcavatorSharedColumnHeights;
 import de.balto.laserexcavator.block.excavator.ExcavatorWorkPhase;
 import de.balto.laserexcavator.screen.ExcavatorMenu;
+import de.balto.laserexcavator.integration.storage.NetworkStorage;
+import de.balto.laserexcavator.integration.storage.AeStorageLink;
+import de.balto.laserexcavator.integration.storage.RsStorageLink;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.Items;
 import de.balto.laserexcavator.item.upgrade.ExcavatorUpgradeType;
 import de.balto.laserexcavator.network.excavator.ExcavatorNetworking;
 import de.balto.laserexcavator.debug.ExcavatorProfiler;
@@ -72,6 +81,7 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
     private static final String TAG_SELECTION_HEIGHT = "SelectionHeight";
     private static final String TAG_SELECTION_LENGTH = "SelectionLength";
     private static final String TAG_SCAN_STATE = "ScanState";
+    private static final String TAG_EXCAVATION_PATTERN = "ExcavationPattern";
     private static final String TAG_SCAN_INDEX = "ScanIndex";
     private static final String TAG_HIGHEST_SURFACE_Y = "HighestSurfaceY";
     private static final String TAG_BLOCKS_EXCAVATED = "BlocksExcavated";
@@ -104,15 +114,15 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
 
     private ExcavatorDeliveryManager deliveries;
     private int syncedPendingDeliveryCount;
+    private final Item[] networkFuels = {Items.AIR, Items.AIR, Items.AIR};
+    private int networkFuelTarget = 1;
+    private final NetworkStorage networkStorage = new NetworkStorage(this);
 
     private long lastStorageWaitCheckedRevision = -1L;
 
     /**
-     * Exact target/drop set that most recently hit storage backpressure. Keeping
-     * it lets the machine test the real requirement and automatically restart the
-     * same laser as soon as sufficient space is available. These fields are only
-     * transient; after a world reload a STORAGE_FULL machine simply reselects a
-     * target and rebuilds the same state if the storage is still full.
+     * Transient target and drops saved on storage backpressure. Retry the same shot when space returns;
+     * after reload, reselect the target.
      */
     private @Nullable BlockPos storageBlockedTarget;
     private int storageBlockedColumnIndex = -1;
@@ -125,6 +135,8 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
 
     private ExcavatorScanState scanState = ExcavatorScanState.IDLE;
     private final ExcavatorColumnState columns = new ExcavatorColumnState();
+    private final ExcavatorLayerTargetQueue layerTargetQueue = new ExcavatorLayerTargetQueue();
+    private ExcavatorExcavationPattern excavationPattern = ExcavatorExcavationPattern.RANDOM;
     private int blocksExcavated = 0;
 
     private int activeColumnIndex = -1;
@@ -146,6 +158,8 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
     // Reused mutable positions avoid short-lived BlockPos allocations.
     private final BlockPos.MutableBlockPos chunkCheckCursor = new BlockPos.MutableBlockPos();
 
+    private @Nullable ExcavatorForceFieldStore clientForceFieldStore;
+
     // Cached until dimensions or facing change.
     private @Nullable ExcavatorArea cachedExcavatorArea;
     private @Nullable Direction cachedAreaFacing;
@@ -159,15 +173,6 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
     private final ExcavatorSolarManager solar;
     private @Nullable ExcavatorLootCache.Table lootTableCache;
 
-    /**
-     * Development-only stress/grid bypass. While enabled the machine does not
-     * consume FE, run internal generators, perform storage-capacity checks, or
-     * enqueue real item deliveries. Loot is still generated so transport visuals
-     * keep their normal representative item/block. This flag is intentionally
-     * transient and is never persisted.
-     */
-    private boolean developmentBenchmarkResourceBypass;
-
     private final ItemStackHandler outputInventory = new ItemStackHandler(OUTPUT_SLOTS) {
         @Override
         protected void onContentsChanged(int slot) {
@@ -178,9 +183,8 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
                 else deliveries.onOutputSlotChanged(slot);
             }
 
-            // Due deliveries are persisted once after the whole due bucket has
-            // been processed. External mutations still need an immediate dirty
-            // mark because no batch-level delivery callback follows them.
+            // Persist due deliveries after processing the bucket; external mutations require an immediate dirty
+            // mark.
             if (!internalDeliveryChange) setChanged();
         }
     };
@@ -188,10 +192,7 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
     private final ExcavatorTransferItemHandler externalTransferOutput;
     private final ExcavatorTransferItemHandler externalTransferAutomation;
 
-    /**
-     * Standard NeoForge/Forge Energy input. External systems may insert power but
-     * cannot extract it back out of the excavator.
-     */
+    /** External FE input only; extraction is disabled. */
     private final ExcavatorEnergyStorage energyStorage;
 
     private final ContainerData menuData = new ContainerData() {
@@ -211,6 +212,7 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
                 case ExcavatorMenu.DATA_FILTER_CAPACITY -> getFilterCapacity();
                 case ExcavatorMenu.DATA_ENERGY_STORED -> getEnergyStored();
                 case ExcavatorMenu.DATA_ENERGY_CAPACITY -> getEnergyCapacity();
+                case ExcavatorMenu.DATA_ENERGY_LIMIT_PERCENT -> energyStorage.getChargeLimitPercent();
                 case ExcavatorMenu.DATA_ENERGY_USAGE -> getCurrentEnergyUsagePerTick();
                 case ExcavatorMenu.DATA_ENERGY_PER_BLOCK -> getEnergyPerBlock();
                 case ExcavatorMenu.DATA_FUEL_BURN_REMAINING -> fuel.burnTicksRemaining();
@@ -219,11 +221,14 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
                 case ExcavatorMenu.DATA_FILTER_WHITELIST -> isFilterWhitelist() ? 1 : 0;
                 case ExcavatorMenu.DATA_SOLAR_STATUS -> solar.status();
                 case ExcavatorMenu.DATA_FILTER_SKIPPING -> filterSkipCooldownEndTick != Long.MIN_VALUE && level != null && level.getGameTime() < filterSkipCooldownEndTick ? 1 : 0;
+                case ExcavatorMenu.DATA_EXCAVATION_PATTERN -> excavationPattern.id();
+                case ExcavatorMenu.DATA_NETWORK_ACTIVE -> hasStorageUpgrade() ? 1 : 0;
+                case ExcavatorMenu.DATA_NETWORK_FUEL_TARGET -> networkFuelTarget;
                 default -> {
                     int filterSlot = index - ExcavatorMenu.DATA_FILTER_START;
-                    yield filterSlot >= 0 && filterSlot < MAX_FILTER_SLOTS
-                            ? getFilterBlockRegistryId(filterSlot)
-                            : 0;
+                    yield filterSlot >= 0 && filterSlot < MAX_FILTER_SLOTS ? getFilterBlockRegistryId(filterSlot)
+                            : index >= ExcavatorMenu.DATA_NETWORK_FUEL_START && index < ExcavatorMenu.DATA_NETWORK_FUEL_START + 3
+                            ? BuiltInRegistries.ITEM.getId(networkFuels[index - ExcavatorMenu.DATA_NETWORK_FUEL_START]) : 0;
                 }
             };
         }
@@ -252,8 +257,8 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
         );
         fuel = new ExcavatorFuelManager(energyStorage, this::setChanged, () -> level.fuelValues());
         solar = new ExcavatorSolarManager(energyStorage);
-        externalTransferOutput = new ExcavatorTransferItemHandler(outputInventory, fuel.inventory(), false);
-        externalTransferAutomation = new ExcavatorTransferItemHandler(outputInventory, fuel.inventory(), true);
+        externalTransferOutput = new ExcavatorTransferItemHandler(outputInventory, fuel.inventory(), false, () -> !hasStorageUpgrade());
+        externalTransferAutomation = new ExcavatorTransferItemHandler(outputInventory, fuel.inventory(), true, () -> !hasStorageUpgrade());
         upgrades = new ExcavatorUpgradeManager(
                 () -> level != null,
                 this::isBusy,
@@ -273,23 +278,23 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
         long blockEntityProfile = ExcavatorProfiler.begin(ExcavatorProfiler.Section.BLOCK_ENTITY_TICK);
         try {
             blockEntity.syncFluidProtection(serverLevel);
+            blockEntity.networkStorage.tick(serverLevel);
+            if (serverLevel.getGameTime() % 20L == 0) blockEntity.refillNetworkFuel(serverLevel);
             ExcavatorProfiler.increment(ExcavatorProfiler.Counter.EXCAVATOR_SERVER_TICKS);
-            if (!blockEntity.developmentBenchmarkResourceBypass) {
-                int solarGeneration = 0;
-                if (blockEntity.solar.isInstalled()) {
-                    long solarProfile = ExcavatorProfiler.begin(ExcavatorProfiler.Section.SOLAR_PROCESSING);
-                    solarGeneration = blockEntity.solar.tick(serverLevel, pos);
-                    ExcavatorProfiler.end(ExcavatorProfiler.Section.SOLAR_PROCESSING, solarProfile);
-                }
-
-                long fuelProfile = ExcavatorProfiler.begin(ExcavatorProfiler.Section.FUEL_PROCESSING);
-                blockEntity.fuel.tick(solarGeneration);
-                ExcavatorProfiler.end(ExcavatorProfiler.Section.FUEL_PROCESSING, fuelProfile);
-
-                long deliveryProfile = ExcavatorProfiler.begin(ExcavatorProfiler.Section.DELIVERY_PROCESSING);
-                blockEntity.processDueDeliveries(serverLevel);
-                ExcavatorProfiler.end(ExcavatorProfiler.Section.DELIVERY_PROCESSING, deliveryProfile);
+            int solarGeneration = 0;
+            if (blockEntity.solar.isInstalled()) {
+                long solarProfile = ExcavatorProfiler.begin(ExcavatorProfiler.Section.SOLAR_PROCESSING);
+                solarGeneration = blockEntity.solar.tick(serverLevel, pos);
+                ExcavatorProfiler.end(ExcavatorProfiler.Section.SOLAR_PROCESSING, solarProfile);
             }
+
+            long fuelProfile = ExcavatorProfiler.begin(ExcavatorProfiler.Section.FUEL_PROCESSING);
+            blockEntity.fuel.tick(solarGeneration);
+            ExcavatorProfiler.end(ExcavatorProfiler.Section.FUEL_PROCESSING, fuelProfile);
+
+            long deliveryProfile = ExcavatorProfiler.begin(ExcavatorProfiler.Section.DELIVERY_PROCESSING);
+            blockEntity.processDueDeliveries(serverLevel);
+            ExcavatorProfiler.end(ExcavatorProfiler.Section.DELIVERY_PROCESSING, deliveryProfile);
 
             if (blockEntity.isOverheating()) return;
 
@@ -320,6 +325,57 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
         return outputInventory;
     }
 
+    public boolean hasStorageUpgrade() { return upgrades.hasStorageNetwork(); }
+    public AeStorageLink getAeStorageHost() { return networkStorage.aeHost(); }
+    public RsStorageLink getRsStorageHost() { return networkStorage.rsHost(); }
+    public boolean setNetworkFuel(int index, Item item) {
+        if (!hasStorageUpgrade() || index < 0 || index >= 3 || item == null) return false;
+        if (item != Items.AIR) {
+            if (level == null || !ExcavatorFuelManager.isFuel(item.getDefaultInstance(), level.fuelValues())) return false;
+            for (int i = 0; i < networkFuels.length; i++) if (i != index && networkFuels[i] == item) return false;
+        }
+        networkFuels[index] = item;
+        setChangedAndSync();
+        return true;
+    }
+    public boolean setNetworkFuelTarget(int target) {
+        if (!hasStorageUpgrade() || target < 0 || target > 64) return false;
+        if (networkFuelTarget == target) return true;
+        networkFuelTarget = target;
+        setChangedAndSync();
+        return true;
+    }
+    private void refillNetworkFuel(ServerLevel level) {
+        if (!hasStorageUpgrade() || !fuel.isEnabled() || networkFuelTarget == 0 && fuel.burnTicksRemaining() > 0) return;
+        ItemStack current = fuel.inventory().getStackInSlot(0);
+        int target = Math.max(1, networkFuelTarget);
+        if (current.getCount() >= target) return;
+        for (Item item : networkFuels) {
+            if (item == Items.AIR || !current.isEmpty() && current.getItem() != item) continue;
+            ItemStack wanted = item.getDefaultInstance();
+            int amount = Math.min(target - current.getCount(), wanted.getMaxStackSize());
+            int accepted = amount - fuel.inventory().insertItem(0, wanted.copyWithCount(amount), true).getCount();
+            if (accepted <= 0) continue;
+            int extracted = networkStorage.extract(wanted, accepted);
+            if (extracted <= 0) continue;
+            ItemStack remainder = fuel.inventory().insertItem(0, wanted.copyWithCount(extracted), false);
+            if (!remainder.isEmpty()) networkStorage.insert(remainder);
+            break;
+        }
+    }
+    private boolean hasOutputBacklog() {
+        for (int i = 0; i < outputInventory.getSlots(); i++) if (!outputInventory.getStackInSlot(i).isEmpty()) return true;
+        return false;
+    }
+    private void transferOldOutput() {
+        if (!hasStorageUpgrade()) return;
+        for (int i = 0; i < outputInventory.getSlots(); i++) {
+            ItemStack stack = outputInventory.getStackInSlot(i);
+            if (stack.isEmpty()) continue;
+            int inserted = networkStorage.insert(stack);
+            if (inserted > 0) outputInventory.extractItem(i, inserted, false);
+        }
+    }
     public ItemStackHandler getUpgradeInventory() {
         return upgrades.inventory();
     }
@@ -439,6 +495,8 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
         if (level instanceof ServerLevel serverLevel) {
             restoreSavedTimers(serverLevel.getGameTime());
             syncFluidProtection(serverLevel);
+        } else if (level != null && level.isClientSide()) {
+            ExcavatorForceFieldManager.onClientLoaded(this);
         }
     }
 
@@ -484,19 +542,36 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
 
     @Override
     public void onChunkUnloaded() {
+        networkStorage.close();
         if (level instanceof ServerLevel serverLevel) {
             ExcavatorFluidProtection.update(serverLevel, worldPosition, null);
+        } else if (level != null && level.isClientSide()) {
+            releaseClientForceFieldStore();
         }
         super.onChunkUnloaded();
     }
 
     @Override
     public void setRemoved() {
+        networkStorage.close();
         if (level instanceof ServerLevel serverLevel) {
             ExcavatorFluidProtection.update(serverLevel, worldPosition, null);
+        } else if (level != null && level.isClientSide()) {
+            releaseClientForceFieldStore();
         }
         unregisterSharedColumns();
         super.setRemoved();
+    }
+
+    public ExcavatorForceFieldStore getClientForceFieldStore() {
+        if (level == null || !level.isClientSide()) throw new IllegalStateException("Force-field stores are client-only");
+        if (clientForceFieldStore == null) clientForceFieldStore = ExcavatorForceFieldManager.createInitializedStore(this);
+        return clientForceFieldStore;
+    }
+
+    private void releaseClientForceFieldStore() {
+        ExcavatorForceFieldManager.onClientRemoved(this);
+        clientForceFieldStore = null;
     }
 
     private int sharedHeightForColumn(
@@ -509,7 +584,7 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
         int sharedY = ExcavatorSharedColumnHeights.getCurrentY(level, worldX, worldZ, localY);
         if (sharedY != localY) {
             ExcavatorProfiler.increment(ExcavatorProfiler.Counter.SHARED_HEIGHT_STALE_LOCAL_AVOIDED);
-            columns.setCurrentHeight(columnIndex, sharedY);
+            updateColumnHeight(columnIndex, sharedY);
         }
         return sharedY;
     }
@@ -547,27 +622,22 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
         return energyStorage.getMaxEnergyStored();
     }
 
-    /**
-     * Fills internal FE storage to capacity without applying the external receive-rate limit.
-     * Used by development stress tooling; the transient fill is not persisted.
-     *
-     * Returns the FE added to reach the configured capacity.
-     */
-    public int debugFillEnergyToCapacity() {
-        int capacity = getEnergyCapacity();
-        int before = getEnergyStored();
-        if (before >= capacity) return 0;
-        energyStorage.loadStoredEnergy(capacity);
-        return capacity - before;
+    public boolean setEnergyLimitPercent(int percent) {
+        if (percent < 0 || percent > 100) return false;
+        if (energyStorage.getChargeLimitPercent() != percent) {
+            energyStorage.setChargeLimitPercent(percent);
+            setChangedAndSync();
+        }
+        return true;
     }
 
-    /**
-     * Enables the lightweight development benchmark mode used by isolated stress
-     * grid setups. The flag is runtime-only so ordinary saved
-     * excavators can never become permanently free/void-output machines.
-     */
-    public void debugSetBenchmarkResourceBypass(boolean enabled) {
-        developmentBenchmarkResourceBypass = enabled;
+    /** Fill internal FE without the external receive limit for stress tests. Returns FE added; not persisted. */
+    public int debugFillEnergyToCapacity() {
+        int limit = energyStorage.getChargeLimitEnergy();
+        int before = getEnergyStored();
+        if (before >= limit) return 0;
+        energyStorage.loadStoredEnergy(limit);
+        return limit - before;
     }
 
     public int getEnergyPerBlock() {
@@ -576,20 +646,18 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
     }
 
     public int getCurrentEnergyUsagePerTick() {
-        if (developmentBenchmarkResourceBypass || scanState != ExcavatorScanState.EXCAVATING || isOverheating()) return 0;
+        if (scanState != ExcavatorScanState.EXCAVATING || isOverheating()) return 0;
         if (filterSkipCooldownEndTick != Long.MIN_VALUE) return 0;
         if (level != null && level.getGameTime() < nextLaserReadyTick) return 0;
-        // Energy is now paid once, when the block is actually mined.
         return getEnergyPerBlock();
     }
 
     private boolean hasEnergyForLaserShot() {
-        return developmentBenchmarkResourceBypass || getEnergyStored() >= getEnergyPerBlock();
+        return getEnergyStored() >= getEnergyPerBlock();
     }
 
     private void startLaserVisual(ServerLevel level, BlockPos target) {
-        // Lifetime is client-local. A resume simply refreshes this target's beam on
-        // each observing client, where duplicate target beams are coalesced.
+        // A resumed beam is refreshed per client; duplicate target beams are coalesced.
         ExcavatorNetworking.sendLaserStart(level, worldPosition, target);
     }
 
@@ -607,6 +675,61 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
 
     public ExcavatorScanState getScanState() {
         return scanState;
+    }
+
+    public ExcavatorExcavationPattern getExcavationPattern() {
+        return excavationPattern;
+    }
+
+    /** Saved and synchronized per machine; the menu may change it when not actively mining. */
+    public boolean setExcavationPattern(ExcavatorExcavationPattern pattern) {
+        if (pattern == null) return false;
+        if (scanState == ExcavatorScanState.SCANNING || scanState == ExcavatorScanState.EXCAVATING
+                || scanState == ExcavatorScanState.STORAGE_FULL || deliveries.hasPending()) return false;
+        if (excavationPattern == pattern) return true;
+        excavationPattern = pattern;
+        layerTargetQueue.clear();
+        setChangedAndSync();
+        return true;
+    }
+
+    private void updateColumnHeight(int columnIndex, int y) {
+        if (excavationPattern != ExcavatorExcavationPattern.LAYERS || !layerTargetQueue.isInitialized()) {
+            columns.setCurrentHeight(columnIndex, y);
+            return;
+        }
+        // Rebuild ordering after shared-column registration or demotion changes column heights.
+        if (!layerTargetQueue.isSynchronized(columns)) {
+            columns.setCurrentHeight(columnIndex, y);
+            layerTargetQueue.rebuild(columns);
+            return;
+        }
+        columns.setCurrentHeight(columnIndex, y);
+        layerTargetQueue.updateHeight(columnIndex, y);
+        layerTargetQueue.markSynchronized(columns);
+    }
+
+    private void removeActiveColumnAt(int slot) {
+        if (excavationPattern == ExcavatorExcavationPattern.LAYERS && layerTargetQueue.isInitialized()) {
+            layerTargetQueue.ensureSynchronized(columns);
+            layerTargetQueue.beforeRemove(columns, slot);
+            columns.removeActiveColumnAt(slot);
+            layerTargetQueue.markSynchronized(columns);
+        } else {
+            columns.removeActiveColumnAt(slot);
+        }
+    }
+
+    private void removeActiveColumnByColumnIndex(int columnIndex) {
+        if (excavationPattern == ExcavatorExcavationPattern.LAYERS && layerTargetQueue.isInitialized()) {
+            layerTargetQueue.ensureSynchronized(columns);
+            int slot = layerTargetQueue.activeSlot(columnIndex);
+            if (slot >= 0) {
+                removeActiveColumnAt(slot);
+                return;
+            }
+        }
+        columns.removeActiveColumnByColumnIndex(columnIndex);
     }
 
     public int getTotalColumns() {
@@ -707,6 +830,7 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
         unregisterSharedColumns();
         clampSelectionToAreaUpgrade();
         columns.beginScan(getTotalColumns());
+        layerTargetQueue.clear();
         blocksExcavated = 0;
         clearActiveAnimation();
         enterScanningState();
@@ -823,9 +947,7 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
 
     private void initializeExcavation(ServerLevel level) {
         int total = getTotalColumns();
-        // Once excavation starts the scanned surface becomes the mutable logical
-        // surface. Transfer the array instead of cloning it so large excavation areas
-        // do not retain two full height maps for the same columns.
+        // Transfer the scanned height array into active excavation; avoid retaining two copies.
         columns.beginExcavationState(total);
 
         ExcavatorArea area = getExcavatorArea();
@@ -837,9 +959,7 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
             int worldX = area.worldXForColumn(i);
             int worldZ = area.worldZForColumn(i);
 
-            // Never make initialization load an excavation chunk. Keep the scanned
-            // height and retain this column as active; target selection will resolve
-            // it normally once its chunk is loaded again.
+            // Do not load chunks during setup. Keep the scanned height active until its chunk loads.
             LevelChunk loadedChunk = level.getChunkSource().getChunkNow(worldX >> 4, worldZ >> 4);
             if (loadedChunk == null) {
                 columns.addActiveColumn(i);
@@ -847,7 +967,7 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
             }
 
             ExcavatorTargetScanner.Result resolved = targetScanner.initializeColumn(level, worldX, worldZ, y, area.min().getY(), unrestricted, loadedChunk);
-            columns.setCurrentHeight(i, resolved.y());
+            updateColumnHeight(i, resolved.y());
             if (resolved.y() != ExcavationScanner.NO_SURFACE) {
                 columns.addActiveColumn(i);
             }
@@ -855,6 +975,9 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
 
         columns.trimActiveColumns();
         columns.markExcavationInitialized();
+        if (excavationPattern == ExcavatorExcavationPattern.LAYERS) {
+            layerTargetQueue.rebuild(columns);
+        }
         ensureSharedColumnsRegistered(level);
         blocksExcavated = 0;
     }
@@ -864,6 +987,9 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
             initializeExcavation(level);
         }
         ensureSharedColumnsRegistered(level);
+        if (excavationPattern == ExcavatorExcavationPattern.LAYERS) {
+            layerTargetQueue.ensureSynchronized(columns);
+        }
 
         if (columns.activeCount() <= 0 && filterSkipCooldownEndTick == Long.MIN_VALUE) {
             finishExcavation();
@@ -884,10 +1010,10 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
 
         // Starting with no power remains valid: wait without firing a cosmetic beam.
         if (!hasEnergyForLaserShot()) return;
-        selectRandomTarget(level);
+        selectTarget(level);
     }
 
-    private void selectRandomTarget(ServerLevel level) {
+    private void selectTarget(ServerLevel level) {
         long targetProfile = ExcavatorProfiler.begin(ExcavatorProfiler.Section.TARGET_SELECTION);
         try {
             long setupProfile = ExcavatorProfiler.begin(ExcavatorProfiler.Section.TARGET_SELECTION_SETUP);
@@ -896,6 +1022,11 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
             boolean unrestricted = canShareColumnHeights();
             if (unrestricted) ensureSharedColumnsRegistered(level);
             else ExcavatorProfiler.increment(ExcavatorProfiler.Counter.SHARED_HEIGHT_PRIVATE_PATH_SELECTIONS);
+            if (excavationPattern == ExcavatorExcavationPattern.LAYERS) {
+                layerTargetQueue.ensureSynchronized(columns);
+                // Restore pending columns from newly loaded chunks at their correct height and row priority.
+                layerTargetQueue.restoreLoadedChunks(level, area, columns);
+            }
 
             int aboveLocalRangeSkips = 0;
             int maxAboveLocalRangeSkips = Math.max(1, Math.min(columns.activeCount(), 16));
@@ -903,7 +1034,29 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
 
             while (columns.activeCount() > 0) {
                 long columnProfile = ExcavatorProfiler.begin(ExcavatorProfiler.Section.TARGET_COLUMN_CHOICE);
-                LoadedColumnSelection loadedColumn = findLoadedActiveColumn(level, area, random.nextInt(columns.activeCount()));
+                LoadedColumnSelection loadedColumn;
+                if (excavationPattern == ExcavatorExcavationPattern.LAYERS) {
+                    // Mine highest layer first, then +X within +Z rows; suspend unloaded chunks.
+                    int columnIndex = layerTargetQueue.peekColumn();
+                    int activeSlot = layerTargetQueue.activeSlot(columnIndex);
+                    if (activeSlot < 0) {
+                        ExcavatorProfiler.end(ExcavatorProfiler.Section.TARGET_COLUMN_CHOICE, columnProfile);
+                        return;
+                    }
+                    int worldX = area.worldXForColumn(columnIndex);
+                    int worldZ = area.worldZForColumn(columnIndex);
+                    LevelChunk chunk = level.getChunkSource().getChunkNow(worldX >> 4, worldZ >> 4);
+                    if (chunk == null) {
+                        // Suspend the whole unavailable chunk without changing its column heights or active
+                        // state.
+                        layerTargetQueue.suspendChunk(worldX >> 4, worldZ >> 4, area);
+                        ExcavatorProfiler.end(ExcavatorProfiler.Section.TARGET_COLUMN_CHOICE, columnProfile);
+                        continue;
+                    }
+                    loadedColumn = new LoadedColumnSelection(activeSlot, chunk);
+                } else {
+                    loadedColumn = findLoadedActiveColumn(level, area, random.nextInt(columns.activeCount()));
+                }
                 ExcavatorProfiler.end(ExcavatorProfiler.Section.TARGET_COLUMN_CHOICE, columnProfile);
                 if (loadedColumn == null) return;
 
@@ -915,12 +1068,12 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
                 boolean sharedColumn = unrestricted && columns.isSharedColumn(columnIndex);
                 int currentY = sharedColumn ? sharedHeightForColumn(level, columnIndex, worldX, worldZ) : columns.currentHeight(columnIndex);
                 ExcavatorTargetScanner.Result target = targetScanner.resolveTarget(level, worldX, worldZ, currentY, area.min().getY(), area.max().getY(), unrestricted, sharedColumn, loadedColumn.chunk());
-                columns.setCurrentHeight(columnIndex, target.y());
+                updateColumnHeight(columnIndex, target.y());
                 ExcavatorProfiler.end(ExcavatorProfiler.Section.TARGET_RESOLUTION, resolutionProfile);
                 int y = target.y();
 
                 if (y == ExcavationScanner.NO_SURFACE || y < area.min().getY()) {
-                    columns.removeActiveColumnAt(activeSlot);
+                    removeActiveColumnAt(activeSlot);
                     continue;
                 }
 
@@ -931,6 +1084,14 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
                 }
 
                 if (target.handling() == ExcavatorUpgradeManager.TargetHandling.IGNORED) {
+                    // In layer mode, defer an unchanged top candidate to avoid retrying it forever this tick.
+                    if (excavationPattern == ExcavatorExcavationPattern.LAYERS && y == currentY) return;
+                    continue;
+                }
+
+                // Shared-height or filter changes may change the candidate layer; reorder by highest Y, then row.
+                if (excavationPattern == ExcavatorExcavationPattern.LAYERS
+                        && layerTargetQueue.peekColumn() != columnIndex) {
                     continue;
                 }
 
@@ -958,11 +1119,8 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
     }
 
     /**
-     * Advances past one configured filter block without removing it. Lower filter
-     * tiers wait for part or all of a normal mining cycle before another target
-     * may be selected; Filter V defaults to no cooldown and therefore skips immediately.
-     *
-     * Returns true when a cooldown was started and target selection should stop for this tick.
+     * Skip a filtered block without removing it. Lower tiers may require a mining cooldown; returns true if
+     * selection must pause.
      */
     private boolean skipFilteredTarget(
             ServerLevel level,
@@ -974,7 +1132,7 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
         int nextY = filteredY - 1;
         if (nextY < area.min().getY()) {
             nextY = ExcavationScanner.NO_SURFACE;
-            columns.removeActiveColumnAt(activeSlot);
+            removeActiveColumnAt(activeSlot);
         }
         if (ExcavatorProfiler.isEnabled()) {
             int previousY = columns.currentHeight(columnIndex);
@@ -984,7 +1142,7 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
                 ExcavatorProfiler.increment(ExcavatorProfiler.Counter.PRIVATE_CURSOR_UPWARD_REGRESSIONS);
             }
         }
-        columns.setCurrentHeight(columnIndex, nextY);
+        updateColumnHeight(columnIndex, nextY);
 
         int cooldownTicks = LaserExcavatorConfig.filterSkipCooldownTicks(
                 upgrades.tier(ExcavatorUpgradeType.FILTER),
@@ -1028,9 +1186,7 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
             BlockState state = storageRetry ? resolveActiveTargetForCompletion(level, chunk) : targetState;
             if (state == null || chunk == null || !completeActiveTarget(level, state, chunk)) return;
 
-            if (!developmentBenchmarkResourceBypass) {
-                energyStorage.consumeInternal(getEnergyPerBlock());
-            }
+            energyStorage.consumeInternal(getEnergyPerBlock());
             nextLaserReadyTick = level.getGameTime() + Math.max(1, getLaserWorkDurationTicks());
             startLaserVisual(level, target);
         } finally {
@@ -1089,7 +1245,6 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
                         getExcavationTool(level)
                 );
                 ExcavatorProfiler.increment(ExcavatorProfiler.Counter.NORMAL_LOOT_TABLE_CALLS);
-
             }
 
             if (hasAutoSmeltingUpgrade() && !drops.isEmpty()) {
@@ -1100,7 +1255,7 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
             ExcavatorProfiler.end(ExcavatorProfiler.Section.LOOT_GENERATION, lootProfile);
         }
 
-        if (!developmentBenchmarkResourceBypass && !deliveries.canFitAll(drops)) {
+        if (hasStorageUpgrade() ? hasOutputBacklog() || !networkStorage.canFit(drops) : !deliveries.canFitAll(drops)) {
             waitForStorageCapacity(target, activeColumnIndex, state, drops);
             return false;
         }
@@ -1118,12 +1273,9 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
         }
 
         int transportDurationTicks = drops.isEmpty() ? 0 : getTransportDurationTicks(target);
-        if (!developmentBenchmarkResourceBypass && !drops.isEmpty()) {
-            if (cachedLoot != null) {
-                enqueuePendingCachedDelivery(level, transportDurationTicks, cachedLoot);
-            } else {
-                enqueuePendingDelivery(level, transportDurationTicks, drops);
-            }
+        if (!drops.isEmpty()) {
+            if (cachedLoot != null) enqueuePendingCachedDelivery(level, transportDurationTicks, cachedLoot);
+            else enqueuePendingDelivery(level, transportDurationTicks, drops);
         }
 
         if (!representative.isEmpty()) {
@@ -1164,7 +1316,7 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
                         level, target.getX(), target.getZ(), columns.currentHeight(activeColumnIndex));
                 if (sharedY != target.getY()) {
                     ExcavatorProfiler.increment(ExcavatorProfiler.Counter.SHARED_HEIGHT_INFLIGHT_REDIRECTS);
-                    columns.setCurrentHeight(activeColumnIndex, sharedY);
+                    updateColumnHeight(activeColumnIndex, sharedY);
                     stopCurrentTarget(true);
                     return null;
                 }
@@ -1200,7 +1352,8 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
             return false;
         }
 
-        ExcavatorBlockSyncBatcher.queueRemoval(level, target);
+        // Preserve filtering context across section-based network batching.
+        ExcavatorBlockSyncBatcher.queueRemoval(level, target, excavationPattern == ExcavatorExcavationPattern.LAYERS);
 
         blocksExcavated++;
         ExcavatorProfiler.increment(ExcavatorProfiler.Counter.BLOCKS_EXCAVATED);
@@ -1255,8 +1408,9 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
             return;
         }
 
-        if (lastStorageWaitCheckedRevision == deliveries.storageRevision()) return;
-        if (!deliveries.canFitAll(storageBlockedDrops)) {
+        if (!hasStorageUpgrade() && lastStorageWaitCheckedRevision == deliveries.storageRevision()) return;
+        if (hasStorageUpgrade() && level.getGameTime() % 20L != 0) return;
+        if (hasStorageUpgrade() ? hasOutputBacklog() || !networkStorage.canFit(storageBlockedDrops) : !deliveries.canFitAll(storageBlockedDrops)) {
             lastStorageWaitCheckedRevision = deliveries.storageRevision();
             return;
         }
@@ -1310,9 +1464,9 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
             int nextY = columns.isSharedColumn(columnIndex)
                     ? targetScanner.advanceSharedAfterRemoval(level, chunk, x, z, removedY, minY)
                     : targetScanner.advanceLocalAfterRemoval(level, chunk, x, z, removedY, minY);
-            columns.setCurrentHeight(columnIndex, nextY);
+            updateColumnHeight(columnIndex, nextY);
             if (nextY == ExcavationScanner.NO_SURFACE || nextY < minY) {
-                columns.removeActiveColumnByColumnIndex(columnIndex);
+                removeActiveColumnByColumnIndex(columnIndex);
             }
             return;
         }
@@ -1327,9 +1481,9 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
                 ExcavatorProfiler.increment(ExcavatorProfiler.Counter.PRIVATE_CURSOR_UPWARD_REGRESSIONS);
             }
         }
-        columns.setCurrentHeight(columnIndex, nextY);
+        updateColumnHeight(columnIndex, nextY);
         if (nextY == ExcavationScanner.NO_SURFACE) {
-            columns.removeActiveColumnByColumnIndex(columnIndex);
+            removeActiveColumnByColumnIndex(columnIndex);
         }
     }
 
@@ -1344,6 +1498,7 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
         if (level instanceof ServerLevel serverLevel && (scanState == ExcavatorScanState.EXCAVATING || scanState == ExcavatorScanState.STORAGE_FULL)
                 && !ExcavatorRunningLimits.get(serverLevel).changeTier(serverLevel, worldPosition, getSpeedUpgradeTier())) pauseExcavation();
         lootTableCache = null;
+        if (level != null) level.invalidateCapabilities(worldPosition);
         setChanged();
     }
 
@@ -1409,9 +1564,8 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
     }
 
     private int excavationRemovalFlags() {
-        // Client synchronization is intentionally omitted here. ExcavatorBlockSyncBatcher
-        // sends compact section-local removal payloads after a distance-adaptive batching
-        // window. Drops are calculated separately and item entities must never be spawned.
+        // BlockSyncBatcher sends compact, distance-batched removals; drops are separate and must not spawn item
+        // entities.
         int commonFlags = Block.UPDATE_SUPPRESS_DROPS | Block.UPDATE_INVISIBLE;
         return LaserExcavatorConfig.SUPPRESS_NEIGHBOR_UPDATES.get()
                 ? commonFlags | Block.UPDATE_KNOWN_SHAPE
@@ -1426,6 +1580,8 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
     }
 
     private void processDueDeliveries(ServerLevel level) {
+        if (hasStorageUpgrade()) transferOldOutput();
+        deliveries.setExternalInserter(hasStorageUpgrade() ? networkStorage::insert : null);
         ExcavatorDeliveryManager.ProcessResult result = deliveries.processDue(level.getGameTime());
         if (!result.changed()) return;
         setChanged();
@@ -1448,6 +1604,7 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
         unregisterSharedColumns();
         targetScanner.clearCaches();
         columns.finishExcavation();
+        layerTargetQueue.clear();
         filterSkipCooldownEndTick = Long.MIN_VALUE;
         nextLaserReadyTick = Long.MIN_VALUE;
         scanState = ExcavatorScanState.COMPLETE;
@@ -1472,6 +1629,7 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
         targetScanner.clearCaches();
         scanState = ExcavatorScanState.IDLE;
         columns.resetAll();
+        layerTargetQueue.clear();
         blocksExcavated = 0;
         filterSkipCooldownEndTick = Long.MIN_VALUE;
         nextLaserReadyTick = Long.MIN_VALUE;
@@ -1501,6 +1659,10 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
         saveExcavationState(tag);
         saveInventories(tag);
         fuel.save(tag);
+        for (int i = 0; i < networkFuels.length; i++) if (networkFuels[i] != Items.AIR) tag.putString("NetworkFuel" + i, BuiltInRegistries.ITEM.getKey(networkFuels[i]).toString());
+        tag.putInt("NetworkFuelTarget", networkFuelTarget);
+        tag.putInt("EnergyLimitPercent", energyStorage.getChargeLimitPercent());
+        networkStorage.save(tag);
         upgrades.saveFilter(tag);
         deliveries.save(tag);
     }
@@ -1549,6 +1711,8 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
         loadCommonState(tag);
         if (tag.getBooleanOr(TAG_CLIENT_SYNC_ONLY, false)) {
             loadClientSyncState();
+            if (level != null && level.isClientSide() && clientForceFieldStore != null)
+                ExcavatorForceFieldManager.refreshFromBlockEntity(this);
             return;
         }
 
@@ -1557,6 +1721,13 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
         loadExcavationState(tag);
         loadInventories(tag);
         fuel.load(tag);
+        for (int i = 0; i < networkFuels.length; i++) {
+            String key = tag.getString("NetworkFuel" + i).orElse("");
+            networkFuels[i] = key.isEmpty() ? Items.AIR : BuiltInRegistries.ITEM.getValue(Identifier.parse(key));
+        }
+        networkFuelTarget = Math.max(0, Math.min(64, tag.getIntOr("NetworkFuelTarget", 1)));
+        energyStorage.setChargeLimitPercent(tag.getIntOr("EnergyLimitPercent", 100));
+        networkStorage.load(tag);
         upgrades.loadFilter(tag);
         clampSelectionToAreaUpgrade();
         deliveries.load(tag);
@@ -1589,6 +1760,8 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
         );
 
         scanState = ExcavatorScanState.byId(tag.getIntOr(TAG_SCAN_STATE, 0));
+        excavationPattern = ExcavatorExcavationPattern.byId(tag.getIntOr(TAG_EXCAVATION_PATTERN, 0));
+        layerTargetQueue.clear();
         int loadedHighestSurfaceY = tag.getInt(TAG_HIGHEST_SURFACE_Y).isPresent()
                 ? tag.getIntOr(TAG_HIGHEST_SURFACE_Y, 0)
                 : ExcavationScanner.NO_SURFACE;
@@ -1682,6 +1855,7 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
         tag.putInt(TAG_SELECTION_HEIGHT, selectionHeight);
         tag.putInt(TAG_SELECTION_LENGTH, selectionLength);
         tag.putInt(TAG_SCAN_STATE, scanState.id());
+        tag.putInt(TAG_EXCAVATION_PATTERN, excavationPattern.id());
         tag.putInt(TAG_SCAN_INDEX, columns.scanIndex());
         tag.putInt(TAG_HIGHEST_SURFACE_Y, columns.highestSurfaceY());
         tag.putInt(TAG_BLOCKS_EXCAVATED, blocksExcavated);
@@ -1710,6 +1884,7 @@ public class ExcavatorBlockEntity extends BlockEntity implements MenuProvider {
         tag.putInt(TAG_SELECTION_HEIGHT, selectionHeight);
         tag.putInt(TAG_SELECTION_LENGTH, selectionLength);
         tag.putInt(TAG_SCAN_STATE, scanState.id());
+        tag.putInt(TAG_EXCAVATION_PATTERN, excavationPattern.id());
         tag.putInt(TAG_SCAN_INDEX, columns.scanIndex());
         tag.putInt(TAG_HIGHEST_SURFACE_Y, columns.highestSurfaceY());
         tag.putInt(TAG_BLOCKS_EXCAVATED, blocksExcavated);

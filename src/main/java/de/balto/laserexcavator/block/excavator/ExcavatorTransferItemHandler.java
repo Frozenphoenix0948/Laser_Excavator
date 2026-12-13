@@ -9,17 +9,20 @@ import net.neoforged.neoforge.transfer.transaction.SnapshotJournal;
 import net.neoforged.neoforge.transfer.transaction.TransactionContext;
 
 import java.util.Objects;
+import java.util.function.BooleanSupplier;
 
 public final class ExcavatorTransferItemHandler implements ResourceHandler<ItemResource> {
     private final ItemStackHandler output;
     private final ItemStackHandler fuel;
     private final boolean allowFuel;
+    private final BooleanSupplier outputAvailable;
     private final SlotJournal[] journals;
 
-    public ExcavatorTransferItemHandler(ItemStackHandler output, ItemStackHandler fuel, boolean allowFuel) {
+    public ExcavatorTransferItemHandler(ItemStackHandler output, ItemStackHandler fuel, boolean allowFuel, BooleanSupplier outputAvailable) {
         this.output = output;
         this.fuel = fuel;
         this.allowFuel = allowFuel;
+        this.outputAvailable = outputAvailable;
         journals = new SlotJournal[size()];
         for (int i = 0; i < journals.length; i++) journals[i] = new SlotJournal(i);
     }
@@ -35,18 +38,21 @@ public final class ExcavatorTransferItemHandler implements ResourceHandler<ItemR
 
     @Override
     public ItemResource getResource(int index) {
-        return ItemResource.of(inventory(index).getStackInSlot(slot(index)));
+        return index < output.getSlots() && !outputAvailable.getAsBoolean() ? ItemResource.of(ItemStack.EMPTY)
+                : ItemResource.of(inventory(index).getStackInSlot(slot(index)));
     }
 
     @Override
     public long getAmountAsLong(int index) {
-        return inventory(index).getStackInSlot(slot(index)).getCount();
+        return index < output.getSlots() && !outputAvailable.getAsBoolean() ? 0
+                : inventory(index).getStackInSlot(slot(index)).getCount();
     }
 
     @Override
     public long getCapacityAsLong(int index, ItemResource resource) {
         var handler = inventory(index);
-        return resource.isEmpty() ? 0 : Math.min(handler.getSlotLimit(slot(index)), resource.getMaxStackSize());
+        return resource.isEmpty() || index < output.getSlots() && !outputAvailable.getAsBoolean() ? 0
+                : Math.min(handler.getSlotLimit(slot(index)), resource.getMaxStackSize());
     }
 
     @Override
@@ -76,7 +82,7 @@ public final class ExcavatorTransferItemHandler implements ResourceHandler<ItemR
         long profile = ExcavatorProfiler.begin(ExcavatorProfiler.Section.EXTERNAL_ITEM_HANDLER);
         try {
             var handler = inventory(index);
-            if (amount <= 0 || resource.isEmpty() || index >= output.getSlots()) return 0;
+            if (amount <= 0 || resource.isEmpty() || index >= output.getSlots() || !outputAvailable.getAsBoolean()) return 0;
             ItemStack current = handler.getStackInSlot(slot(index));
             if (!resource.equals(ItemResource.of(current))) return 0;
             int extracted = handler.extractItem(slot(index), amount, true).getCount();

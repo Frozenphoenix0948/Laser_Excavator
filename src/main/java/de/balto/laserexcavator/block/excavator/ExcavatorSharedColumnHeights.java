@@ -133,11 +133,7 @@ public final class ExcavatorSharedColumnHeights {
         return shared == null ? fallbackMinY : shared.minY;
     }
 
-    /**
-     * Moves the cursor only if it still equals expectedY. This prevents a
-     * late laser completion from moving the shared cursor back upward after another
-     * excavator already advanced the same column.
-     */
+    /** Advance only when the cursor still equals expectedY; late lasers cannot rewind a shared column. */
     public static int advance(ServerLevel level, int x, int z, int expectedY, int nextY) {
         SharedColumn shared = state(level).sharedColumns.get(key(x, z));
         if (shared == null) return nextY;

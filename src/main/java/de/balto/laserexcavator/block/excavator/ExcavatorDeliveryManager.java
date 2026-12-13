@@ -15,10 +15,6 @@ import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
 
-/**
- * This Manager handles the deliveries so everything that happens between
- * breaking a block and it being put into the inventory.
- */
 public final class ExcavatorDeliveryManager {
     private static final String NBT_DELIVERIES = "PendingDeliveries";
     private static final String NBT_ARRIVAL = "ArrivalGameTime";
@@ -29,6 +25,7 @@ public final class ExcavatorDeliveryManager {
     private static int stackCacheMisses;
 
     private final ItemStackHandler outputInventory;
+    private java.util.function.ToIntFunction<ItemStack> externalInserter;
     private final Long2ObjectOpenHashMap<ArrayList<Delivery>> pendingByTick = new Long2ObjectOpenHashMap<>();
     private final ArrayList<Long> catchUpTicks = new ArrayList<>();
     private final Reference2IntOpenHashMap<Item> itemSlots = new Reference2IntOpenHashMap<>();
@@ -44,6 +41,8 @@ public final class ExcavatorDeliveryManager {
         indexedItemBySlot = new Item[slots];
         itemSlots.defaultReturnValue(0);
     }
+
+    public void setExternalInserter(java.util.function.ToIntFunction<ItemStack> inserter) { externalInserter = inserter; }
 
     public record ProcessResult(boolean changed, boolean becameEmpty) {
         public static final ProcessResult NONE = new ProcessResult(false, false);
@@ -143,7 +142,9 @@ public final class ExcavatorDeliveryManager {
         for (int i = 0; i < deliveries.size(); i++) {
             Delivery delivery = deliveries.get(i);
             ExcavatorProfiler.increment(ExcavatorProfiler.Counter.DELIVERY_BATCHES_PROCESSED);
-            ItemStack remainder = insertIndexed(materialize(delivery));
+            ItemStack stack = materialize(delivery);
+            ItemStack remainder = externalInserter == null ? insertIndexed(stack)
+                    : stack.copyWithCount(Math.max(0, stack.getCount() - externalInserter.applyAsInt(stack)));
             if (remainder.isEmpty()) {
                 pendingDeliveryCount--;
                 ExcavatorProfiler.increment(ExcavatorProfiler.Counter.DELIVERY_STACKS_INSERTED);

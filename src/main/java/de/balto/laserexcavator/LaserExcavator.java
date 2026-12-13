@@ -13,6 +13,9 @@ import de.balto.laserexcavator.item.ModCreativeTabs;
 import de.balto.laserexcavator.item.ModItems;
 import de.balto.laserexcavator.network.excavator.ExcavatorNetworking;
 import de.balto.laserexcavator.recipe.ConfigurableRecipes;
+import de.balto.laserexcavator.integration.storage.AeStorageLink;
+import de.balto.laserexcavator.integration.storage.RsStorageLink;
+import net.neoforged.fml.ModList;
 import de.balto.laserexcavator.screen.ModMenuTypes;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.fml.ModContainer;
@@ -37,6 +40,8 @@ public final class LaserExcavator {
         ModMenuTypes.MENUS.register(modEventBus);
 
         modEventBus.addListener(ExcavatorCapabilities::registerCapabilities);
+        if (ModList.get().isLoaded("ae2")) modEventBus.addListener(AeStorageLink::registerCapabilities);
+        if (ModList.get().isLoaded("refinedstorage")) modEventBus.addListener(RsStorageLink::registerCapabilities);
         modEventBus.addListener(ExcavatorNetworking::registerPayloads);
 
         NeoForge.EVENT_BUS.addListener(ExcavatorNetworking::onServerTickPost);

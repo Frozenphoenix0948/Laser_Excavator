@@ -2,6 +2,7 @@ package de.balto.laserexcavator.item;
 
 import de.balto.laserexcavator.LaserExcavator;
 import net.minecraft.core.registries.Registries;
+import de.balto.laserexcavator.integration.storage.NetworkStorage;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.item.CreativeModeTab;
 import net.minecraft.world.item.CreativeModeTabs;
@@ -29,6 +30,7 @@ public final class ModCreativeTabs {
                         output.accept(ModItems.SPEED_UPGRADE_TIER_5.get());
 
                         output.accept(ModItems.AUTO_SMELTING_UPGRADE.get());
+                        if (NetworkStorage.available()) output.accept(ModItems.STORAGE_NETWORK_UPGRADE.get());
 
                         output.accept(ModItems.AREA_UPGRADE_32.get());
                         output.accept(ModItems.AREA_UPGRADE_64.get());

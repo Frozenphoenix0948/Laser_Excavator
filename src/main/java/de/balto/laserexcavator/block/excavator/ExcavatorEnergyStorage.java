@@ -16,6 +16,7 @@ public final class ExcavatorEnergyStorage extends SnapshotJournal<ExcavatorEnerg
     private final Runnable changeListener;
 
     private int energy;
+    private int chargeLimitPercent = 100;
     private long receiveBudgetTick = Long.MIN_VALUE;
     private int receivedThisTick;
     private boolean internalChangePending;
@@ -80,14 +81,15 @@ public final class ExcavatorEnergyStorage extends SnapshotJournal<ExcavatorEnerg
     @Override public boolean canExtract() { return false; }
     @Override public boolean canReceive() { return true; }
 
-    public int remainingCapacity() {
-        int capacity = capacity();
-        return capacity - Math.min(energy, capacity);
-    }
+    public int getChargeLimitPercent() { return chargeLimitPercent; }
+    public int getChargeLimitEnergy() { return chargeLimitPercent == 0 ? 0 : (int) Math.max(1L, (long) capacity() * chargeLimitPercent / 100L); }
+    public void setChargeLimitPercent(int percent) { chargeLimitPercent = Mth.clamp(percent, 0, 100); }
+
+    public int remainingCapacity() { return Math.max(0, getChargeLimitEnergy() - energy); }
 
     public int addInternal(int amount) {
         if (amount <= 0) return 0;
-        int capacity = capacity(), stored = Math.min(energy, capacity);
+        int capacity = getChargeLimitEnergy(), stored = Math.min(energy, capacity);
         int accepted = Math.min(amount, capacity - stored);
         if (accepted <= 0) return 0;
         energy = stored + accepted;
@@ -99,7 +101,7 @@ public final class ExcavatorEnergyStorage extends SnapshotJournal<ExcavatorEnerg
     public int addInternalUnits(int energyPerUnit, int maxUnits) {
         if (energyPerUnit <= 0 || maxUnits <= 0) return 0;
 
-        int capacity = capacity(), stored = Math.min(energy, capacity);
+        int capacity = getChargeLimitEnergy(), stored = Math.min(energy, capacity);
         int accepted = Math.min(maxUnits, (capacity - stored) / energyPerUnit);
         if (accepted <= 0) return 0;
         energy = stored + accepted * energyPerUnit;

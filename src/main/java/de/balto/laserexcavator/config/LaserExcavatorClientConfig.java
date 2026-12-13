@@ -1,5 +1,7 @@
 package de.balto.laserexcavator.config;
 
+import de.balto.laserexcavator.ExcavatorBuildFeatures;
+
 import net.neoforged.neoforge.common.ModConfigSpec;
 
 public final class LaserExcavatorClientConfig {
@@ -12,6 +14,10 @@ public final class LaserExcavatorClientConfig {
         public String label() { return label; }
     }
 
+    // Retain old serialized names for compatibility with existing client TOML files.
+    // The renderer only exposes LEGACY and GPU at runtime.
+    public enum RenderBackend { LEGACY, GPU, GPU_V2, GPU_V3, GPU_V4 }
+
     public enum TransportRenderMode {
         NORMAL("Normal"), DOTS("Dots"), OFF("Off");
 
@@ -22,14 +28,16 @@ public final class LaserExcavatorClientConfig {
     }
 
     public enum TransportDebugMode { NORMAL, DISABLED, PROCESS_ONLY, MARKERS_ONLY }
-    public enum BlockUpdateDebugMode { NORMAL, NO_REMESH, NO_BLOCK_SYNC }
+    public enum BlockUpdateDebugMode { NORMAL, DIRECT_LIGHT, NO_REMESH, NO_LIGHT, NO_BLOCK_SYNC }
     public enum RenderingDebugMode { NORMAL, ALL_DISABLED }
 
     public static final ModConfigSpec SPEC;
 
     public static final ModConfigSpec.EnumValue<RenderPreset> RENDER_PRESET;
+    public static final ModConfigSpec.EnumValue<RenderBackend> RENDER_BACKEND;
     public static final ModConfigSpec.IntValue LASER_VISUAL_DURATION_TICKS;
     public static final ModConfigSpec.BooleanValue EMIT_VANILLA_BREAK_EFFECTS;
+    public static final ModConfigSpec.BooleanValue LASERS_ENABLED;
     public static final ModConfigSpec.BooleanValue TRANSPORTS_ENABLED;
     public static final ModConfigSpec.BooleanValue TRANSPORT_MARKERS_ONLY;
     public static final ModConfigSpec.IntValue MAX_LASERS_PER_EXCAVATOR;
@@ -70,21 +78,25 @@ public final class LaserExcavatorClientConfig {
                 " These values are chosen independently by each client and are never synchronized from a server."
         ).push("rendering");
         RENDER_PRESET = builder.defineEnum("preset", RenderPreset.NORMAL);
+        RENDER_BACKEND = builder.comment(" Renderer backend. GPU outsources most calculations to the GPU.")
+                .defineEnum("backend", RenderBackend.LEGACY);
         LASER_VISUAL_DURATION_TICKS = builder.comment(" Cosmetic excavation-laser lifetime in ticks. This does not change mining speed or FE use.")
                 .defineInRange("laserVisualDurationTicks", 20, 1, 200);
         EMIT_VANILLA_BREAK_EFFECTS = builder.comment(" Play vanilla block-break sounds and particles locally when excavator block removals reach this client.")
                 .define("emitVanillaBreakEffects", false);
-        TRANSPORTS_ENABLED = builder.comment(" Render transported block/item visuals. Disabling this skips client transport packet decoding and visuals.")
+        LASERS_ENABLED = builder.comment(" Render laser visuals. Disabling this skips all processing of laser packages.")
+                .define("lasersEnabled", true);
+        TRANSPORTS_ENABLED = builder.comment(" Render transported block/item visuals. Disabling this skips all processing of transport packages.")
                 .define("transportsEnabled", true);
         TRANSPORT_MARKERS_ONLY = builder.comment(
-                        " When transport rendering is enabled, render transports as the cheapest opaque markers instead of cubes and billboards."
+                        " When transport rendering is enabled, render transports as markers instead of cubes and billboards."
                 )
                 .define("transportMarkersOnly", false);
         MAX_LASERS_PER_EXCAVATOR = builder.comment(" Maximum number of laser visuals kept per excavator on this client.")
                 .defineInRange("maxLasersPerExcavator", 32, 1, 4096);
         MAX_TRANSPORTS_PER_EXCAVATOR = builder.comment(
                         " Maximum number of active transport visual records kept per excavator on this client.",
-                        " New transport visuals are skipped while the limit is full; active transports are never evicted early."
+                        " New transport visuals are skipped while the limit is full."
                 )
                 .defineInRange("maxTransportsPerExcavator", 1024, 16, 65536);
         MIN_TRANSPORT_BLOCK_LIGHT = builder.comment(" Minimum block-light level used for transport lighting; sampled sky light is preserved.")
@@ -153,33 +165,22 @@ public final class LaserExcavatorClientConfig {
                 .defineInRange("renderDistance", 512, 16, 2048);
         builder.pop();
 
-        builder.comment(
-                " Client-only transport rendering diagnostics.",
-                " These options never change server-side excavation behavior or transport networking."
-        ).push("debugRendering");
-        TRANSPORT_DEBUG_MODE = builder.comment(
-                        " Transport rendering diagnostic mode.",
-                        " NORMAL: normal renderer.",
-                        " DISABLED: keep transport cache/network state, but skip LOD/representation rendering work.",
-                        " PROCESS_ONLY: run normal transport cache, LOD, traversal and representative selection, but submit no geometry.",
-                        " MARKERS_ONLY: render every visible in-range transport as the cheapest small opaque marker."
-                )
-                .defineEnum("transportDebugMode", TransportDebugMode.NORMAL);
-        BLOCK_UPDATE_DEBUG_MODE = builder.comment(
-                        " Excavation client block-update diagnostic mode.",
-                        " NORMAL: apply excavated AIR states and request section remeshes normally.",
-                        " NO_REMESH: apply AIR states, but suppress LevelRenderer section-dirty/remesh requests.",
-                        " NO_BLOCK_SYNC: ignore excavator block-removal payloads on the client entirely (diagnostic only; reload chunks after testing)."
-                )
-                .defineEnum("blockUpdateDebugMode", BlockUpdateDebugMode.NORMAL);
-        RENDERING_DEBUG_MODE = builder.comment(
-                        " Whole excavator rendering diagnostic mode.",
-                        " NORMAL: render force fields, pillars, lasers and transports normally.",
-                        " ALL_DISABLED: skip the complete excavator block-entity renderer and global transport marker flush.",
-                        " This does not change excavation, networking, client block sync or chunk remeshing."
-                )
-                .defineEnum("renderingDebugMode", RenderingDebugMode.NORMAL);
-        builder.pop();
+        if (ExcavatorBuildFeatures.DEV_TOOLS) {
+            builder.comment("Development-only rendering diagnostics.").push("debugRendering");
+            TRANSPORT_DEBUG_MODE = builder.comment(
+                            "NORMAL, DISABLED, PROCESS_ONLY, or MARKERS_ONLY.")
+                    .defineEnum("transportDebugMode", TransportDebugMode.NORMAL);
+            BLOCK_UPDATE_DEBUG_MODE = builder.comment(
+                            "NORMAL, DIRECT_LIGHT, NO_REMESH, NO_LIGHT, or NO_BLOCK_SYNC.")
+                    .defineEnum("blockUpdateDebugMode", BlockUpdateDebugMode.NORMAL);
+            RENDERING_DEBUG_MODE = builder.comment("NORMAL or ALL_DISABLED.")
+                    .defineEnum("renderingDebugMode", RenderingDebugMode.NORMAL);
+            builder.pop();
+        } else {
+            TRANSPORT_DEBUG_MODE = null;
+            BLOCK_UPDATE_DEBUG_MODE = null;
+            RENDERING_DEBUG_MODE = null;
+        }
 
         builder.comment(
                 " Client-side excavator visual ingestion limits.",
@@ -198,6 +199,18 @@ public final class LaserExcavatorClientConfig {
     private LaserExcavatorClientConfig() {}
 
     public static RenderPreset renderPreset() { return RENDER_PRESET.get(); }
+    public static RenderBackend requestedRenderBackend() { return RENDER_BACKEND.get(); }
+    public static boolean isGpuBackend() { return activeRenderBackend() != RenderBackend.LEGACY; }
+    // Compatibility with the laser renderer: the unified GPU backend uses the GPU_V3 path.
+    public static boolean isGpuPrototype() { return isGpuBackend(); }
+    public static boolean isRenderBackendAvailable(RenderBackend backend) { return true; }
+    public static RenderBackend activeRenderBackend() {
+        return requestedRenderBackend() == RenderBackend.LEGACY ? RenderBackend.LEGACY : RenderBackend.GPU;
+    }
+    public static void setRenderBackend(RenderBackend backend) {
+        if (isRenderBackendAvailable(backend))
+            RENDER_BACKEND.set(backend == RenderBackend.LEGACY ? RenderBackend.LEGACY : RenderBackend.GPU);
+    }
 
     public static void applyRenderPreset(RenderPreset preset) {
         if (preset == RenderPreset.CUSTOM) return;
@@ -217,6 +230,7 @@ public final class LaserExcavatorClientConfig {
     private static void resetPresetValues() {
         LASER_VISUAL_DURATION_TICKS.set(20);
         EMIT_VANILLA_BREAK_EFFECTS.set(false);
+        LASERS_ENABLED.set(true);
         TRANSPORTS_ENABLED.set(true);
         TRANSPORT_MARKERS_ONLY.set(false);
         MIN_TRANSPORT_BLOCK_LIGHT.set(8);
@@ -260,20 +274,23 @@ public final class LaserExcavatorClientConfig {
     }
 
     public static TransportDebugMode transportDebugMode() {
-        TransportDebugMode override = transportDebugModeOverride;
-        if (override != null) return override;
+        if (ExcavatorBuildFeatures.DEV_TOOLS && transportDebugModeOverride != null)
+            return transportDebugModeOverride;
         if (!TRANSPORTS_ENABLED.get()) return TransportDebugMode.DISABLED;
+        TransportDebugMode normal = TRANSPORT_MARKERS_ONLY.get()
+                ? TransportDebugMode.MARKERS_ONLY : TransportDebugMode.NORMAL;
+        if (!ExcavatorBuildFeatures.DEV_TOOLS) return normal;
         TransportDebugMode mode = TRANSPORT_DEBUG_MODE.get();
-        return mode == TransportDebugMode.NORMAL && TRANSPORT_MARKERS_ONLY.get()
-                ? TransportDebugMode.MARKERS_ONLY : mode;
+        return mode == TransportDebugMode.NORMAL ? normal : mode;
     }
 
     public static void setTransportDebugModeOverride(TransportDebugMode mode) { transportDebugModeOverride = mode; }
     public static void clearTransportDebugModeOverride() { transportDebugModeOverride = null; }
     public static boolean hasTransportDebugModeOverride() { return transportDebugModeOverride != null; }
-    public static TransportDebugMode configuredTransportDebugMode() { return TRANSPORT_DEBUG_MODE.get(); }
+    public static TransportDebugMode configuredTransportDebugMode() { return ExcavatorBuildFeatures.DEV_TOOLS ? TRANSPORT_DEBUG_MODE.get() : TransportDebugMode.NORMAL; }
 
     public static BlockUpdateDebugMode blockUpdateDebugMode() {
+        if (!ExcavatorBuildFeatures.DEV_TOOLS) return BlockUpdateDebugMode.NORMAL;
         BlockUpdateDebugMode override = blockUpdateDebugModeOverride;
         return override != null ? override : BLOCK_UPDATE_DEBUG_MODE.get();
     }
@@ -281,9 +298,10 @@ public final class LaserExcavatorClientConfig {
     public static void setBlockUpdateDebugModeOverride(BlockUpdateDebugMode mode) { blockUpdateDebugModeOverride = mode; }
     public static void clearBlockUpdateDebugModeOverride() { blockUpdateDebugModeOverride = null; }
     public static boolean hasBlockUpdateDebugModeOverride() { return blockUpdateDebugModeOverride != null; }
-    public static BlockUpdateDebugMode configuredBlockUpdateDebugMode() { return BLOCK_UPDATE_DEBUG_MODE.get(); }
+    public static BlockUpdateDebugMode configuredBlockUpdateDebugMode() { return ExcavatorBuildFeatures.DEV_TOOLS ? BLOCK_UPDATE_DEBUG_MODE.get() : BlockUpdateDebugMode.NORMAL; }
 
     public static RenderingDebugMode renderingDebugMode() {
+        if (!ExcavatorBuildFeatures.DEV_TOOLS) return RenderingDebugMode.NORMAL;
         RenderingDebugMode override = renderingDebugModeOverride;
         return override != null ? override : RENDERING_DEBUG_MODE.get();
     }
@@ -292,5 +310,5 @@ public final class LaserExcavatorClientConfig {
     public static void setRenderingDebugModeOverride(RenderingDebugMode mode) { renderingDebugModeOverride = mode; }
     public static void clearRenderingDebugModeOverride() { renderingDebugModeOverride = null; }
     public static boolean hasRenderingDebugModeOverride() { return renderingDebugModeOverride != null; }
-    public static RenderingDebugMode configuredRenderingDebugMode() { return RENDERING_DEBUG_MODE.get(); }
+    public static RenderingDebugMode configuredRenderingDebugMode() { return ExcavatorBuildFeatures.DEV_TOOLS ? RENDERING_DEBUG_MODE.get() : RenderingDebugMode.NORMAL; }
 }

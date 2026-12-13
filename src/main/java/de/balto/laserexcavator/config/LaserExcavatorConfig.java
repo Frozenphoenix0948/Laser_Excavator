@@ -1,5 +1,7 @@
 package de.balto.laserexcavator.config;
 
+import de.balto.laserexcavator.ExcavatorBuildFeatures;
+
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.Identifier;
 import net.minecraft.world.level.block.Block;
@@ -83,7 +85,6 @@ public final class LaserExcavatorConfig {
     public static final ModConfigSpec.IntValue SOLAR_SKY_CHECK_INTERVAL;
     public static final ModConfigSpec.IntValue SOLAR_MAX_WATER_BLOCKS;
 
-
     public static final RecipeConfig EXCAVATOR_RECIPE;
     public static final RecipeConfig SPEED_TIER_1_RECIPE;
     public static final RecipeConfig SPEED_TIER_2_RECIPE;
@@ -114,11 +115,7 @@ public final class LaserExcavatorConfig {
     public static final RecipeConfig ENERGY_EFFICIENCY_TIER_4_RECIPE;
     public static final RecipeConfig ENERGY_EFFICIENCY_TIER_5_RECIPE;
 
-    /**
-     * Resolved global hard blacklist. The config stores registry IDs because that is
-     * readable/editable for pack authors, while excavation uses Block identity checks
-     * so target scanning never reparses Identifiers in its inner loop.
-     */
+    /** Keep editable blacklist registry IDs in config; resolve to Block identities for fast target matching. */
     private static volatile List<String> cachedUnbreakableIds = List.of();
     private static volatile Set<Block> cachedUnbreakableBlocks = Set.of();
     private static volatile NetworkDebugMode networkDebugModeOverride;
@@ -232,24 +229,26 @@ public final class LaserExcavatorConfig {
                 .defineInRange("visualBatchMaxEvents", 4096, 64, 4096);
         builder.pop();
 
-        builder.comment(
-                        " Server-side networking diagnostic controls.",
-                        " NORMAL: send visual and excavation block-update payloads normally.",
-                        " NO_VISUALS: do not queue or send laser/transport visual payloads.",
-                        " DISABLED: do not queue or send visual payloads or excavation block-update payloads.",
-                        " These modes are for performance diagnosis; DISABLED intentionally leaves client terrain stale until chunks are reloaded."
-                )
-                .push("debug");
-        NETWORK_DEBUG_MODE = builder.defineEnum("networkDebugMode", NetworkDebugMode.NORMAL);
-        builder.pop();
+        if (ExcavatorBuildFeatures.DEV_TOOLS) {
+            builder.comment(
+                            " Server-side networking diagnostics (development builds only).",
+                            " NO_VISUALS: suppress laser/transport packets.",
+                            " DISABLED: also suppress block updates; chunks require reloading after use."
+                    )
+                    .push("debug");
+            NETWORK_DEBUG_MODE = builder.defineEnum("networkDebugMode", NetworkDebugMode.NORMAL);
+            builder.pop();
+        } else {
+            NETWORK_DEBUG_MODE = null;
+        }
 
         builder.comment(
-                        " Development-only benchmark tooling.",
-                        " Keep disabled for normal gameplay. Stress commands can create very large server and renderer workloads."
+                        " Operator-controlled benchmark tooling.",
+                        " Keep disabled for normal gameplay; large grids can generate substantial workloads."
                 )
                 .push("development");
         ENABLE_STRESS_TEST_COMMANDS = builder.comment(
-                        " Enable the development stress-test, synthetic transport, and grid commands."
+                        " Enable public stress-grid commands (and synthetic transport commands in dev builds)."
                 )
                 .define("enableStressTestCommands", false);
         builder.pop();
@@ -566,12 +565,7 @@ public final class LaserExcavatorConfig {
         return (int) Math.min(Integer.MAX_VALUE, Math.max(0L, cost));
     }
 
-    /**
-     * Nominal FE draw per powered excavation tick for the supplied Speed and
-     * Energy Efficiency tiers. The live work loop redistributes any remainder
-     * across the shot, so this is the maximum/rounded-up per-tick value used by
-     * tooltips and balance calculations.
-     */
+    /** Nominal FE per powered tick, rounded up after distributing the shot remainder; used by tooltips. */
     public static int energyPerTick(int speedTier, int efficiencyTier) {
         long energyPerBlock = energyPerBlock(efficiencyTier);
         int interval = Math.max(1, speedInterval(speedTier));
@@ -660,12 +654,7 @@ public final class LaserExcavatorConfig {
         return MAX_HORIZONTAL_SIZE.get();
     }
 
-    /**
-     * Returns the resolved global hard blacklist. Resolution is cached and only
-     * rebuilt when the configured ID list actually changes (including /reload or
-     * a config reload). Unknown-but-syntactically-valid mod IDs are simply ignored
-     * until that block exists in the current registry.
-     */
+    /** Cache resolved blacklist until config changes; ignore unknown but valid mod block IDs. */
     public static Set<Block> unbreakableBlocks() {
         List<? extends String> configured = UNBREAKABLE_BLOCKS.get();
         List<String> cachedIds = cachedUnbreakableIds;
@@ -696,6 +685,7 @@ public final class LaserExcavatorConfig {
     }
 
     public static NetworkDebugMode networkDebugMode() {
+        if (!ExcavatorBuildFeatures.DEV_TOOLS) return NetworkDebugMode.NORMAL;
         NetworkDebugMode override = networkDebugModeOverride;
         return override != null ? override : NETWORK_DEBUG_MODE.get();
     }
@@ -713,7 +703,7 @@ public final class LaserExcavatorConfig {
     }
 
     public static NetworkDebugMode configuredNetworkDebugMode() {
-        return NETWORK_DEBUG_MODE.get();
+        return ExcavatorBuildFeatures.DEV_TOOLS ? NETWORK_DEBUG_MODE.get() : NetworkDebugMode.NORMAL;
     }
 
     public static boolean suppressVisualNetworkPayloads() {

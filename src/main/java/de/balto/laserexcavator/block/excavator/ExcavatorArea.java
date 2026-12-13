@@ -30,10 +30,9 @@ public final class ExcavatorArea {
         height = Math.max(1, height);
         length = Math.max(1, length);
 
-        /*
-         * Center the lateral footprint in world space for every facing. Even widths use
-         * the same asymmetric integer span on both opposing directions; for example,
-         * width 32 spans -16..+15 from the excavator on the lateral axis.
+        /**
+         * Center the footprint for either facing; even widths use -width/2 through width/2-1 (e.g. -16..15
+         * for 32).
          */
         int minSideOffset = -(width / 2);
         int maxSideOffset = minSideOffset + width - 1;

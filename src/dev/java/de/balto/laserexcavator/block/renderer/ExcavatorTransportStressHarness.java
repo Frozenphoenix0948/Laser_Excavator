@@ -41,8 +41,8 @@ public final class ExcavatorTransportStressHarness {
     private static final int DEFAULT_PLANE_SEPARATION = 32;
     private static final int FORCE_FIELD_Y_OFFSET = 12;
     private static final int TICKS_PER_BLOCK = 2;
-    private static final ItemStack BLOCK_VISUAL_STACK = new ItemStack(Blocks.STONE.asItem());
-    private static final ItemStack ITEM_VISUAL_STACK = new ItemStack(Items.DIAMOND);
+    private static ItemStack blockVisualStack;
+    private static ItemStack itemVisualStack;
 
     private static final ExcavatorTransportRenderer RENDERER = new ExcavatorTransportRenderer();
     private static final List<Lane> LANES = new ArrayList<>(DEFAULT_LANE_COUNT);
@@ -84,9 +84,14 @@ public final class ExcavatorTransportStressHarness {
             rebuildPlanes(level);
         }
 
-        ItemStack visualStack = componentKind == ComponentKind.BLOCK
-                ? BLOCK_VISUAL_STACK
-                : ITEM_VISUAL_STACK;
+        ItemStack visualStack;
+        if (componentKind == ComponentKind.BLOCK) {
+            if (blockVisualStack == null) blockVisualStack = new ItemStack(Blocks.STONE.asItem());
+            visualStack = blockVisualStack;
+        } else {
+            if (itemVisualStack == null) itemVisualStack = new ItemStack(Items.DIAMOND);
+            visualStack = itemVisualStack;
+        }
         long gameTime = level.getGameTime();
         for (Lane lane : LANES) {
             ExcavatorClientVisuals.pruneSyntheticVisualSet(lane.visuals, gameTime);
@@ -125,6 +130,13 @@ public final class ExcavatorTransportStressHarness {
         if (level == null || level != activeLevel || LANES.isEmpty()) return;
 
         float partialTick = minecraft.getDeltaTracker().getGameTimeDeltaPartialTick(true);
+        if (LaserExcavatorClientConfig.isGpuBackend()) {
+            for (Lane lane : LANES) {
+                if (!lane.visuals.transports().isEmpty())
+                    ExcavatorGpuTransportRenderer.trackSynthetic(lane.fakeBlockEntity, lane.visuals, level, partialTick);
+            }
+            return;
+        }
         MultiBufferSource.BufferSource buffers = minecraft.renderBuffers().bufferSource();
         PoseStack poseStack = event.getPoseStack();
         Vec3 camera = minecraft.gameRenderer.getMainCamera().position();
@@ -286,6 +298,7 @@ public final class ExcavatorTransportStressHarness {
         for (Lane lane : LANES) {
             ExcavatorClientVisuals.clearSyntheticVisualSet(lane.visuals);
             RENDERER.clearCachedState(lane.fakeBlockEntity);
+            ExcavatorGpuTransportRenderer.untrack(lane.anchor);
         }
         laneCursor = 0;
     }
@@ -295,6 +308,7 @@ public final class ExcavatorTransportStressHarness {
             for (Lane lane : LANES) {
                 ExcavatorClientVisuals.clearSyntheticVisualSet(lane.visuals);
                 RENDERER.clearCachedState(lane.fakeBlockEntity);
+            ExcavatorGpuTransportRenderer.untrack(lane.anchor);
             }
         }
         LANES.clear();

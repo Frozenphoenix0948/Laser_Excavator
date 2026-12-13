@@ -11,10 +11,6 @@ import net.neoforged.neoforge.event.RegisterCommandsEvent;
 
 import java.util.Comparator;
 
-/**
- * Adds  command to allow each player to check their running excavators.
- */
-
 @EventBusSubscriber(modid = LaserExcavator.MODID)
 public final class ExcavatorRunningCommands {
     private ExcavatorRunningCommands() {}

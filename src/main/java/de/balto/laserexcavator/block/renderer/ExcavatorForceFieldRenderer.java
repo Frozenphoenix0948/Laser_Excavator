@@ -1,94 +1,40 @@
 package de.balto.laserexcavator.block.renderer;
 
-import com.mojang.blaze3d.pipeline.RenderPipeline;
-import com.mojang.blaze3d.pipeline.ColorTargetState;
-import com.mojang.blaze3d.pipeline.DepthStencilState;
-import com.mojang.blaze3d.platform.CompareOp;
-import com.mojang.blaze3d.vertex.DefaultVertexFormat;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
-import com.mojang.blaze3d.vertex.VertexFormat;
 import de.balto.laserexcavator.block.blockentities.ExcavatorBlockEntity;
 import de.balto.laserexcavator.block.excavator.ExcavatorArea;
 import de.balto.laserexcavator.block.excavator.ExcavatorBlock;
 import de.balto.laserexcavator.block.excavator.ExcavatorScanState;
-import de.balto.laserexcavator.client.renderer.ExcavatorClientVisuals;
+import de.balto.laserexcavator.client.renderer.ExcavatorForceFieldStore;
 import de.balto.laserexcavator.config.LaserExcavatorClientConfig;
 import de.balto.laserexcavator.debug.ExcavatorProfiler;
-import de.balto.laserexcavator.screen.ExcavatorMenu;
-import de.balto.laserexcavator.screen.ExcavatorScreen;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.multiplayer.ClientLevel;
-import net.minecraft.client.renderer.RenderPipelines;
-import net.minecraft.client.renderer.rendertype.RenderType;
-import net.minecraft.client.renderer.rendertype.RenderSetup;
-import net.minecraft.client.renderer.SubmitNodeCollector;
-import net.minecraft.client.renderer.feature.ModelFeatureRenderer;
-import net.minecraft.client.renderer.state.level.CameraRenderState;
-import net.minecraft.client.renderer.blockentity.state.BlockEntityRenderState;
-import net.minecraft.client.renderer.blockentity.BlockEntityRenderer;
-import net.minecraft.client.renderer.blockentity.BlockEntityRendererProvider;
-import net.minecraft.client.renderer.culling.Frustum;
-import org.jetbrains.annotations.Nullable;
-import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
-import net.minecraft.resources.Identifier;
 import net.minecraft.util.Mth;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 
-import java.lang.ref.WeakReference;
+import java.util.LinkedHashMap;
+import java.util.Map;
 
-public class ExcavatorForceFieldRenderer implements BlockEntityRenderer<ExcavatorBlockEntity, ExcavatorForceFieldRenderer.ExcavatorRenderState> {
-    public static final class ExcavatorRenderState extends BlockEntityRenderState {
-        private ExcavatorBlockEntity blockEntity;
-        private float partialTick;
-    }
-    private static WeakReference<ExcavatorForceFieldRenderer> activeRenderer = new WeakReference<>(null);
-
-    /**
-     * Shared GPU-oriented line path for every force-field and laser segment.
-     * All geometry is opaque, unblended and depth-writing so shader packs can
-     * reject hidden fragments early without needing a separate glow pass.
-     */
-    private static final RenderPipeline OPAQUE_DEPTH_LINES_PIPELINE = RenderPipeline.builder(RenderPipelines.LINES_SNIPPET)
-            .withLocation(Identifier.fromNamespaceAndPath("laserexcavator", "pipeline/opaque_depth_lines"))
-            .withVertexFormat(DefaultVertexFormat.POSITION_COLOR_NORMAL_LINE_WIDTH, VertexFormat.Mode.LINES)
-            .withColorTargetState(ColorTargetState.DEFAULT)
-            .withCull(false)
-            .withDepthStencilState(new DepthStencilState(CompareOp.LESS_THAN_OR_EQUAL, true))
-            .build();
-
-    private static final RenderType OPAQUE_DEPTH_LINES = RenderType.create("laser_excavator_opaque_depth_lines", RenderSetup.builder(OPAQUE_DEPTH_LINES_PIPELINE).createRenderSetup());
-
-    private static final float MEDIUM_LASER_SIDE_OFFSET = 0.056F;
-    private static final float LASER_PULSE_ANGULAR_SCALE = Mth.PI * 4.0F;
+final class ExcavatorForceFieldRenderer {
     private static final double FORCE_FIELD_FULL_GEOMETRY_DISTANCE_SQR = 80.0D * 80.0D;
     private static final double FORCE_FIELD_MID_GEOMETRY_DISTANCE_SQR = 160.0D * 160.0D;
 
-    // The outer cull uses the exact axis-aligned hull of every possible
-    // excavator visual: excavation region + force-field height + excavator block.
-    // Because every laser/transport segment lies between points already inside this
-    // convex AABB, only a small safety margin is needed for beam/pillar/item size.
-    private static final double WHOLE_EFFECT_HULL_PADDING = 4.0D;
-    // Off-screen transport caches are derived data. Discard them on a staggered
-    // ~32-tick cadence so long-hidden excavators release cached ItemStacks/SoA state
-    // without paying a WeakHashMap removal for every culled excavator every frame.
-    private static final long OFFSCREEN_TRANSPORT_CACHE_CLEANUP_MASK = 31L;
+    private enum ForceFieldLod {FULL, MID, FAR}
 
-    private enum ForceFieldLod {
-        FULL,
-        MID,
-        FAR
-    }
+    private record GridKey(int width, int length, int spacing) {}
+    private record GridTemplate(int[] xOffsets, int[] zOffsets) {}
+    private static final int MAX_GRID_TEMPLATES = 64;
+    private final Map<GridKey, GridTemplate> gridTemplates = new LinkedHashMap<>(64, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<GridKey, GridTemplate> eldest) {
+            return size() > MAX_GRID_TEMPLATES;
+        }
+    };
 
-    private final ExcavatorTransportRenderer transportRenderer = new ExcavatorTransportRenderer();
-
-    // Shared by every excavator rendered during the same frame. The force-field
-    // animation is global, so recalculating sin/config/camera state for every
-    // block entity only wastes CPU when many excavators are visible.
     private long preparedForceFieldGameTime = Long.MIN_VALUE;
     private int preparedForceFieldPartialBits = Integer.MIN_VALUE;
     private Vec3 preparedCameraPos = Vec3.ZERO;
@@ -96,164 +42,11 @@ public class ExcavatorForceFieldRenderer implements BlockEntityRenderer<Excavato
     private float preparedPillarOuterRadius;
     private float preparedPillarCoreRadius;
     private float preparedPillarNodeRadius;
-    private int preparedPillarOuterGreen;
     private int preparedGridSpacing = 1;
-    private double preparedMidLaserDistanceSqr;
-    private double preparedFarLaserDistanceSqr;
+    private final float[] preparedOuterCorners = new float[8];
+    private final float[] preparedCoreCorners = new float[8];
 
-    public ExcavatorForceFieldRenderer(BlockEntityRendererProvider.Context context) {
-        activeRenderer = new WeakReference<>(this);
-    }
-
-    public static void clearCachedTransportStates() {
-        ExcavatorForceFieldRenderer renderer = activeRenderer.get();
-        if (renderer != null) renderer.transportRenderer.clearAllCachedStates();
-    }
-
-    @Override
-    public ExcavatorRenderState createRenderState() {
-        return new ExcavatorRenderState();
-    }
-
-    @Override
-    public void extractRenderState(ExcavatorBlockEntity blockEntity, ExcavatorRenderState state, float partialTick, Vec3 cameraPos, @Nullable ModelFeatureRenderer.CrumblingOverlay crumblingOverlay) {
-        BlockEntityRenderer.super.extractRenderState(blockEntity, state, partialTick, cameraPos, crumblingOverlay);
-        state.blockEntity = blockEntity;
-        state.partialTick = partialTick;
-    }
-
-    @Override
-    public void submit(ExcavatorRenderState renderState, PoseStack poseStack, SubmitNodeCollector collector, CameraRenderState cameraState) {
-        if (LaserExcavatorClientConfig.isAllRenderingDisabled()) return;
-        ExcavatorBlockEntity blockEntity = renderState.blockEntity;
-        if (blockEntity == null || !(blockEntity.getLevel() instanceof ClientLevel clientLevel)) return;
-        boolean profiling = ExcavatorProfiler.isEnabled();
-        Frustum frustum = ExcavatorViewFrustum.current(cameraState);
-        if (profiling) ExcavatorProfiler.increment(ExcavatorProfiler.Counter.EXCAVATOR_FRUSTUM_TESTS);
-        if (!frustum.isVisible(getRenderBoundingBox(blockEntity))) {
-            if (shouldClearOffscreenTransportCache(blockEntity.getBlockPos(), clientLevel.getGameTime())) transportRenderer.clearCachedState(blockEntity);
-            if (profiling) ExcavatorProfiler.increment(ExcavatorProfiler.Counter.EXCAVATOR_FRUSTUM_CULLED);
-            return;
-        }
-        if (profiling) ExcavatorProfiler.increment(ExcavatorProfiler.Counter.RENDER_CALLS);
-        BlockPos origin = blockEntity.getBlockPos();
-        ExcavatorMenu previewMenu = findOpenExcavatorMenu(blockEntity);
-        ExcavatorScanState scanState = previewMenu != null ? previewMenu.getScanState() : blockEntity.getScanState();
-        ExcavatorArea area = resolveRenderArea(blockEntity, previewMenu);
-        if (scanState == ExcavatorScanState.IDLE || scanState == ExcavatorScanState.SCANNING) ExcavatorClientVisuals.clear(clientLevel, origin);
-        ExcavatorClientVisuals.VisualSet visuals = ExcavatorClientVisuals.get(clientLevel, origin);
-        boolean energized = scanState == ExcavatorScanState.READY || scanState == ExcavatorScanState.EXCAVATING
-                || scanState == ExcavatorScanState.STORAGE_FULL || blockEntity.hasPendingDeliveries() || visuals.hasAny();
-        float partialTick = renderState.partialTick;
-        collector.submitCustomGeometry(poseStack, OPAQUE_DEPTH_LINES,
-                (pose, consumer) -> renderLines(blockEntity, clientLevel, partialTick, pose, consumer, area, scanState, energized, visuals, profiling));
-        var transportPreparation = transportRenderer.newFramePreparation();
-        collector.submitCustomGeometry(poseStack, ExcavatorTransportRenderer.atlasRenderType(),
-                (pose, consumer) -> transportRenderer.render(visuals, clientLevel, blockEntity, partialTick, pose, consumer, frustum, transportPreparation));
-        collector.submitCustomGeometry(poseStack, ExcavatorTransportRenderer.itemAtlasRenderType(),
-                (pose, consumer) -> transportRenderer.renderItemBillboards(visuals, clientLevel, blockEntity, partialTick, pose, consumer, frustum, transportPreparation));
-    }
-
-    private void renderLines(ExcavatorBlockEntity blockEntity, ClientLevel level, float partialTick, PoseStack.Pose pose,
-                             VertexConsumer consumer, ExcavatorArea displayArea, ExcavatorScanState state, boolean energized,
-                             ExcavatorClientVisuals.VisualSet visuals, boolean profiling) {
-        BlockPos origin = blockEntity.getBlockPos();
-        long fieldProfile = ExcavatorProfiler.begin(profiling, ExcavatorProfiler.Section.FORCE_FIELD_RENDER);
-        renderForceField(blockEntity, level, partialTick, pose, consumer, displayArea, state, energized, profiling);
-        ExcavatorProfiler.end(ExcavatorProfiler.Section.FORCE_FIELD_RENDER, fieldProfile);
-        if (!visuals.lasers().isEmpty()) {
-            long laserProfile = ExcavatorProfiler.begin(profiling, ExcavatorProfiler.Section.LASER_RENDER);
-
-            // Shared laser state is calculated once per block-entity render pass instead of once
-            // per active laser. All laser geometry uses the same line buffer and
-            // base pose, and target coordinates are already excavator-local.
-            double laserRenderGameTime = level.getGameTime() + partialTick;
-            float laserTopY = blockEntity.getForceFieldY() - origin.getY();
-            Vec3 cameraPos = preparedCameraPos;
-            int fullLaserCount = 0;
-            int midLaserCount = 0;
-            int farLaserCount = 0;
-
-            // The excavation midpoint provides a shared distant-LOD decision before
-            // individual laser distance calculations are needed.
-            double laserCenterX = (displayArea.min().getX() + displayArea.max().getX() + 1.0D) * 0.5D;
-            double laserCenterZ = (displayArea.min().getZ() + displayArea.max().getZ() + 1.0D) * 0.5D;
-            double centerDx = laserCenterX - cameraPos.x;
-            double centerDz = laserCenterZ - cameraPos.z;
-            boolean wholeExcavatorFar = centerDx * centerDx + centerDz * centerDz
-                    >= preparedFarLaserDistanceSqr;
-
-            int midLaserSkippedCount = 0;
-            int farLaserSkippedCount = 0;
-
-            if (profiling) {
-                ExcavatorProfiler.increment(ExcavatorProfiler.Counter.LASER_CENTER_FAR_FAST_PATH_TESTS);
-                if (wholeExcavatorFar) {
-                    ExcavatorProfiler.increment(ExcavatorProfiler.Counter.LASER_CENTER_FAR_FAST_PATH_HITS);
-                }
-            }
-
-            if (wholeExcavatorFar) {
-                for (ExcavatorClientVisuals.LaserVisual laser : visuals.lasers()) {
-                    // FAR only keeps half of the source lasers. Selection is based
-                    // on stable laser data, so survivors do not flicker as other
-                    // visuals are added or expire.
-                    if (!shouldRenderFarLaser(laser)) {
-                        farLaserSkippedCount++;
-                        continue;
-                    }
-                    renderFarDistanceLaser(laser, laserTopY, pose, consumer);
-                    farLaserCount++;
-                }
-            } else {
-                for (ExcavatorClientVisuals.LaserVisual laser : visuals.lasers()) {
-                    double worldX = origin.getX() + laser.localX();
-                    double worldZ = origin.getZ() + laser.localZ();
-                    double worldMidY = origin.getY() + (laser.localBottomY() + laserTopY) * 0.5D;
-                    double dx = worldX - cameraPos.x;
-                    double dy = worldMidY - cameraPos.y;
-                    double dz = worldZ - cameraPos.z;
-                    double distanceSqr = dx * dx + dy * dy + dz * dz;
-
-                    if (distanceSqr >= preparedFarLaserDistanceSqr) {
-                        if (!shouldRenderFarLaser(laser)) {
-                            farLaserSkippedCount++;
-                            continue;
-                        }
-                        renderFarDistanceLaser(laser, laserTopY, pose, consumer);
-                        farLaserCount++;
-                    } else if (distanceSqr >= preparedMidLaserDistanceSqr) {
-                        // MID keeps two thirds of source lasers.
-                        if (!shouldRenderMidLaser(laser)) {
-                            midLaserSkippedCount++;
-                            continue;
-                        }
-                        renderMidDistanceLaser(
-                                laser, laserRenderGameTime, laserTopY, origin, cameraPos, pose,
-                                consumer
-                        );
-                        midLaserCount++;
-                    } else {
-                        renderLaser(
-                                laser, laserRenderGameTime, laserTopY, pose, consumer
-                        );
-                        fullLaserCount++;
-                    }
-                }
-            }
-            if (profiling) {
-                ExcavatorProfiler.add(ExcavatorProfiler.Counter.LASERS_FULL_RENDERED, fullLaserCount);
-                ExcavatorProfiler.add(ExcavatorProfiler.Counter.LASERS_MID_RENDERED, midLaserCount);
-                ExcavatorProfiler.add(ExcavatorProfiler.Counter.LASERS_FAR_RENDERED, farLaserCount);
-                ExcavatorProfiler.add(ExcavatorProfiler.Counter.LASERS_MID_DENSITY_SKIPPED, midLaserSkippedCount);
-                ExcavatorProfiler.add(ExcavatorProfiler.Counter.LASERS_FAR_DENSITY_SKIPPED, farLaserSkippedCount);
-            }
-            ExcavatorProfiler.end(ExcavatorProfiler.Section.LASER_RENDER, laserProfile);
-        }
-
-    }
-
-    private void renderForceField(
+    ExcavatorLineGeometry render(
             ExcavatorBlockEntity blockEntity,
             Level level,
             float partialTick,
@@ -261,44 +54,44 @@ public class ExcavatorForceFieldRenderer implements BlockEntityRenderer<Excavato
             VertexConsumer opaqueLines,
             ExcavatorArea area,
             ExcavatorScanState state,
+            int fieldWorldY,
             boolean energized,
             boolean profiling
     ) {
-        BlockPos origin = blockEntity.getBlockPos();
-
-        float minX = area.min().getX() - origin.getX();
-        float maxX = area.max().getX() + 1.0F - origin.getX();
-        float minZ = area.min().getZ() - origin.getZ();
-        float maxZ = area.max().getZ() + 1.0F - origin.getZ();
-        float fieldY = blockEntity.getForceFieldY() - origin.getY();
-        float bottomY = area.min().getY() - origin.getY();
-
+        long setupProfile = ExcavatorProfiler.begin(profiling, ExcavatorProfiler.ForceFieldSubsection.LEGACY_SETUP);
+        ExcavatorForceFieldStore store = blockEntity.getClientForceFieldStore();
+        float minX = store.minX(), maxX = store.maxX(), minZ = store.minZ(), maxZ = store.maxZ();
+        float fieldY = store.fieldY(), bottomY = store.bottomY();
 
         int forceFieldColor = forceFieldColor(state);
         int outlineRed = (forceFieldColor >>> 16) & 0xFF;
         int outlineGreen = (forceFieldColor >>> 8) & 0xFF;
         int outlineBlue = forceFieldColor & 0xFF;
 
-        // The force-field silhouette also shows the selected excavation bounds and
-        // changes color with the machine state.
-        lineX(pose, opaqueLines, minX, maxX, fieldY, minZ, outlineRed, outlineGreen, outlineBlue, 255);
-        lineX(pose, opaqueLines, minX, maxX, fieldY, maxZ, outlineRed, outlineGreen, outlineBlue, 255);
-        lineZ(pose, opaqueLines, minX, fieldY, minZ, maxZ, outlineRed, outlineGreen, outlineBlue, 255);
-        lineZ(pose, opaqueLines, maxX, fieldY, minZ, maxZ, outlineRed, outlineGreen, outlineBlue, 255);
+        ExcavatorLineGeometry lines = new ExcavatorLineGeometry(pose, opaqueLines);
+        ExcavatorProfiler.end(ExcavatorProfiler.ForceFieldSubsection.LEGACY_SETUP, setupProfile);
+        long outlineProfile = ExcavatorProfiler.begin(profiling, ExcavatorProfiler.ForceFieldSubsection.LEGACY_OUTLINE);
 
-        // Before activation the four corner edges make the selected excavation
-        // depth readable without drawing a second, separate selection box.
+        lines.lineX(minX, maxX, fieldY, minZ, outlineRed, outlineGreen, outlineBlue, 255);
+        lines.lineX(minX, maxX, fieldY, maxZ, outlineRed, outlineGreen, outlineBlue, 255);
+        lines.lineZ(minX, fieldY, minZ, maxZ, outlineRed, outlineGreen, outlineBlue, 255);
+        lines.lineZ(maxX, fieldY, minZ, maxZ, outlineRed, outlineGreen, outlineBlue, 255);
+
         if (!energized) {
-            lineY(pose, opaqueLines, minX, bottomY, fieldY, minZ, outlineRed, outlineGreen, outlineBlue, 255);
-            lineY(pose, opaqueLines, maxX, bottomY, fieldY, minZ, outlineRed, outlineGreen, outlineBlue, 255);
-            lineY(pose, opaqueLines, minX, bottomY, fieldY, maxZ, outlineRed, outlineGreen, outlineBlue, 255);
-            lineY(pose, opaqueLines, maxX, bottomY, fieldY, maxZ, outlineRed, outlineGreen, outlineBlue, 255);
-            return;
+            lines.lineY(minX, bottomY, fieldY, minZ, outlineRed, outlineGreen, outlineBlue, 255);
+            lines.lineY(maxX, bottomY, fieldY, minZ, outlineRed, outlineGreen, outlineBlue, 255);
+            lines.lineY(minX, bottomY, fieldY, maxZ, outlineRed, outlineGreen, outlineBlue, 255);
+            lines.lineY(maxX, bottomY, fieldY, maxZ, outlineRed, outlineGreen, outlineBlue, 255);
+            ExcavatorProfiler.end(ExcavatorProfiler.ForceFieldSubsection.LEGACY_OUTLINE, outlineProfile);
+            if (profiling) ExcavatorProfiler.increment(ExcavatorProfiler.Counter.FORCE_FIELD_LEGACY_INACTIVE);
+            return lines;
         }
 
+        ExcavatorProfiler.end(ExcavatorProfiler.ForceFieldSubsection.LEGACY_OUTLINE, outlineProfile);
+        long lodProfile = ExcavatorProfiler.begin(profiling, ExcavatorProfiler.ForceFieldSubsection.LEGACY_LOD);
         prepareForceFieldFrame(level, partialTick);
 
-        double fieldDistanceSqr = distanceToForceFieldSqr(area, blockEntity.getForceFieldY());
+        double fieldDistanceSqr = distanceToForceFieldSqr(area, fieldWorldY);
         ForceFieldLod lod = selectForceFieldLod(fieldDistanceSqr);
         if (profiling) {
             switch (lod) {
@@ -308,17 +101,13 @@ public class ExcavatorForceFieldRenderer implements BlockEntityRenderer<Excavato
             }
         }
 
-        // Grid lines remain visible at every LOD; only their density changes with distance.
         int gridSpacing = switch (lod) {
             case FULL -> preparedGridSpacing;
-            case MID -> Math.max(1, preparedGridSpacing * 2);
-            case FAR -> Math.max(1, preparedGridSpacing * 4);
+            case MID -> preparedGridSpacing * 2;
+            case FAR -> preparedGridSpacing * 4;
         };
-        int minWorldX = area.min().getX();
-        int maxWorldXExclusive = area.max().getX() + 1;
-        int minWorldZ = area.min().getZ();
-        int maxWorldZExclusive = area.max().getZ() + 1;
 
+        // The color differs based on LOD, further away grids are darker to be less visible
         int gridRed = switch (lod) {
             case FULL -> 68;
             case MID -> 52;
@@ -335,45 +124,40 @@ public class ExcavatorForceFieldRenderer implements BlockEntityRenderer<Excavato
             case FAR -> 176;
         };
 
-        for (int worldX = minWorldX + gridSpacing; worldX < maxWorldXExclusive; worldX += gridSpacing) {
-            float x = worldX - origin.getX();
-            lineZ(pose, opaqueLines, x, fieldY, minZ, maxZ, gridRed, gridGreen, gridBlue, 255);
+        int width = area.max().getX() - area.min().getX() + 1;
+        int length = area.max().getZ() - area.min().getZ() + 1;
+
+        ExcavatorProfiler.end(ExcavatorProfiler.ForceFieldSubsection.LEGACY_LOD, lodProfile);
+
+        long gridProfile = ExcavatorProfiler.begin(profiling, ExcavatorProfiler.ForceFieldSubsection.LEGACY_GRID);
+
+        GridTemplate grid = gridTemplate(width, length, gridSpacing);
+        for (int xOffset : grid.xOffsets()) {
+            lines.lineZ(minX + xOffset, fieldY, minZ, maxZ, gridRed, gridGreen, gridBlue, 255);
         }
-        for (int worldZ = minWorldZ + gridSpacing; worldZ < maxWorldZExclusive; worldZ += gridSpacing) {
-            float z = worldZ - origin.getZ();
-            lineX(pose, opaqueLines, minX, maxX, fieldY, z, gridRed, gridGreen, gridBlue, 255);
+        for (int zOffset : grid.zOffsets()) {
+            lines.lineX(minX, maxX, fieldY, minZ + zOffset, gridRed, gridGreen, gridBlue, 255);
         }
+        ExcavatorProfiler.end(ExcavatorProfiler.ForceFieldSubsection.LEGACY_GRID, gridProfile);
 
-        renderSweep(blockEntity, pose, opaqueLines, minX, maxX, minZ, maxZ, fieldY, lod);
-        renderCornerPillars(pose, opaqueLines, minX, maxX, minZ, maxZ, bottomY, fieldY, lod);
-        renderEmitterBeam(pose, opaqueLines, fieldY, lod);
-    }
-
-    private static ExcavatorMenu findOpenExcavatorMenu(ExcavatorBlockEntity blockEntity) {
-        Minecraft minecraft = Minecraft.getInstance();
-        if (!(minecraft.screen instanceof ExcavatorScreen screen)) return null;
-
-        ExcavatorMenu menu = screen.getExcavatorMenu();
-        return menu.getExcavatorPos().equals(blockEntity.getBlockPos()) ? menu : null;
-    }
-
-    private static ExcavatorArea resolveRenderArea(ExcavatorBlockEntity blockEntity, ExcavatorMenu previewMenu) {
-        if (previewMenu == null) return blockEntity.getExcavatorArea();
-
-        int width = previewMenu.getSelectionWidth();
-        int height = previewMenu.getSelectionHeight();
-        int length = previewMenu.getSelectionLength();
-        if (width == blockEntity.getSelectionWidth()
-                && height == blockEntity.getSelectionHeight()
-                && length == blockEntity.getSelectionLength()) {
-            return blockEntity.getExcavatorArea();
+        if (profiling) {
+            int gridLineCount = grid.xOffsets().length + grid.zOffsets().length;
+            ExcavatorProfiler.add(ExcavatorProfiler.Counter.FORCE_FIELD_LEGACY_GRID_LINES, gridLineCount);
         }
 
-        BlockState blockState = blockEntity.getBlockState();
-        Direction facing = blockState.hasProperty(ExcavatorBlock.FACING)
-                ? blockState.getValue(ExcavatorBlock.FACING)
-                : Direction.NORTH;
-        return ExcavatorArea.create(blockEntity.getBlockPos(), facing, width, height, length);
+        long sweepProfile = ExcavatorProfiler.begin(profiling, ExcavatorProfiler.ForceFieldSubsection.LEGACY_SWEEP);
+        renderSweep(blockEntity, lines, minX, maxX, minZ, maxZ, fieldY, lod);
+        ExcavatorProfiler.end(ExcavatorProfiler.ForceFieldSubsection.LEGACY_SWEEP, sweepProfile);
+
+        long pillarProfile = ExcavatorProfiler.begin(profiling, ExcavatorProfiler.ForceFieldSubsection.LEGACY_PILLARS);
+        renderCornerPillars(lines, minX, maxX, minZ, maxZ, bottomY, fieldY, lod);
+        ExcavatorProfiler.end(ExcavatorProfiler.ForceFieldSubsection.LEGACY_PILLARS, pillarProfile);
+
+        long emitterProfile = ExcavatorProfiler.begin(profiling, ExcavatorProfiler.ForceFieldSubsection.LEGACY_EMITTER);
+        renderEmitterBeam(lines, fieldY, lod);
+        ExcavatorProfiler.end(ExcavatorProfiler.ForceFieldSubsection.LEGACY_EMITTER, emitterProfile);
+
+        return lines;
     }
 
     private static int forceFieldColor(ExcavatorScanState state) {
@@ -403,16 +187,35 @@ public class ExcavatorForceFieldRenderer implements BlockEntityRenderer<Excavato
         preparedPillarOuterRadius = LaserExcavatorClientConfig.PILLAR_OUTER_RADIUS.get().floatValue() + 0.025F * pulse;
         preparedPillarCoreRadius = LaserExcavatorClientConfig.PILLAR_CORE_RADIUS.get().floatValue() + 0.010F * pulse;
         preparedPillarNodeRadius = 0.16F + 0.035F * pulse;
-        preparedPillarOuterGreen = Mth.clamp((int) ((0.65F + 0.20F * pulse) * 255.0F), 0, 255);
         preparedGridSpacing = Math.max(1, LaserExcavatorClientConfig.FORCE_FIELD_GRID_SPACING.get());
+        writeSquareCornerOffsets(preparedOuterCorners, preparedPillarOuterRadius);
+        writeSquareCornerOffsets(preparedCoreCorners, preparedPillarCoreRadius);
+    }
 
-        double midLaserDistance = LaserExcavatorClientConfig.LASER_MID_LOD_DISTANCE.get();
-        double farLaserDistance = Math.max(
-                midLaserDistance,
-                LaserExcavatorClientConfig.LASER_FAR_LOD_DISTANCE.get()
-        );
-        preparedMidLaserDistanceSqr = midLaserDistance * midLaserDistance;
-        preparedFarLaserDistanceSqr = farLaserDistance * farLaserDistance;
+    private static void writeSquareCornerOffsets(float[] result, float radius) {
+        result[0] = -radius; result[1] = -radius;
+        result[2] =  radius; result[3] = -radius;
+        result[4] =  radius; result[5] =  radius;
+        result[6] = -radius; result[7] =  radius;
+    }
+
+    private GridTemplate gridTemplate(int width, int length, int spacing) {
+        GridKey key = new GridKey(width, length, spacing);
+        GridTemplate cached = gridTemplates.get(key);
+        if (cached != null) return cached;
+
+        int[] xOffsets = new int[Math.max(0, (width - 1) / spacing)];
+        int[] zOffsets = new int[Math.max(0, (length - 1) / spacing)];
+
+        for (int index = 0, offset = spacing; index < xOffsets.length; index++, offset += spacing)
+            xOffsets[index] = offset;
+
+        for (int index = 0, offset = spacing; index < zOffsets.length; index++, offset += spacing)
+            zOffsets[index] = offset;
+
+        GridTemplate template = new GridTemplate(xOffsets, zOffsets);
+        gridTemplates.put(key, template);
+        return template;
     }
 
     private static ForceFieldLod selectForceFieldLod(double distanceSqr) {
@@ -422,15 +225,8 @@ public class ExcavatorForceFieldRenderer implements BlockEntityRenderer<Excavato
     }
 
     private double distanceToForceFieldSqr(ExcavatorArea area, int forceFieldY) {
-        // Distance to the closest point of the excavation volume rather than
-        // to its center. A player standing inside/next to a large field always
-        // receives full geometry even when its center is far away.
         double nearestX = Mth.clamp(preparedCameraPos.x, area.min().getX(), area.max().getX() + 1.0D);
-        double nearestY = Mth.clamp(
-                preparedCameraPos.y,
-                Math.min(area.min().getY(), forceFieldY),
-                Math.max(area.min().getY(), forceFieldY)
-        );
+        double nearestY = Mth.clamp(preparedCameraPos.y, Math.min(area.min().getY(), forceFieldY), Math.max(area.min().getY(), forceFieldY));
         double nearestZ = Mth.clamp(preparedCameraPos.z, area.min().getZ(), area.max().getZ() + 1.0D);
         double dx = preparedCameraPos.x - nearestX;
         double dy = preparedCameraPos.y - nearestY;
@@ -440,8 +236,7 @@ public class ExcavatorForceFieldRenderer implements BlockEntityRenderer<Excavato
 
     private void renderSweep(
             ExcavatorBlockEntity blockEntity,
-            PoseStack.Pose pose,
-            VertexConsumer lines,
+            ExcavatorLineGeometry lines,
             float minX,
             float maxX,
             float minZ,
@@ -450,33 +245,32 @@ public class ExcavatorForceFieldRenderer implements BlockEntityRenderer<Excavato
             ForceFieldLod lod
     ) {
         BlockState state = blockEntity.getBlockState();
-        Direction facing = state.hasProperty(ExcavatorBlock.FACING)
-                ? state.getValue(ExcavatorBlock.FACING)
-                : Direction.NORTH;
+        Direction facing = state.hasProperty(ExcavatorBlock.FACING) ? state.getValue(ExcavatorBlock.FACING) : Direction.NORTH;
+        float progress = facing.getAxisDirection() == Direction.AxisDirection.NEGATIVE ? 1.0F - preparedSweepAnimation : preparedSweepAnimation;
 
         final float sweepHalfWidth = 0.035F;
-        if (facing.getAxis() == Direction.Axis.Z) {
-            float z = minZ + (maxZ - minZ) * preparedSweepAnimation;
-            lineX(pose, lines, minX, maxX, fieldY, z, 194, 242, 248, 255);
+        if (facing.getAxis() == Direction.Axis.Z)
+        {
+            float z = minZ + (maxZ - minZ) * progress;
+            lines.lineX(minX, maxX, fieldY, z, 194, 242, 248, 255);
             if (lod == ForceFieldLod.FULL) {
-                lineX(pose, lines, minX, maxX, fieldY, z - sweepHalfWidth, 112, 224, 250, 255);
-                lineX(pose, lines, minX, maxX, fieldY, z + sweepHalfWidth, 112, 224, 250, 255);
-                return;
+                lines.lineX(minX, maxX, fieldY, z - sweepHalfWidth, 112, 224, 250, 255);
+                lines.lineX(minX, maxX, fieldY, z + sweepHalfWidth, 112, 224, 250, 255);
             }
-        } else {
-            float x = minX + (maxX - minX) * preparedSweepAnimation;
-            lineZ(pose, lines, x, fieldY, minZ, maxZ, 194, 242, 248, 255);
+        }
+        else
+        {
+            float x = minX + (maxX - minX) * progress;
+            lines.lineZ(x, fieldY, minZ, maxZ, 194, 242, 248, 255);
             if (lod == ForceFieldLod.FULL) {
-                lineZ(pose, lines, x - sweepHalfWidth, fieldY, minZ, maxZ, 112, 224, 250, 255);
-                lineZ(pose, lines, x + sweepHalfWidth, fieldY, minZ, maxZ, 112, 224, 250, 255);
-                return;
+                lines.lineZ(x - sweepHalfWidth, fieldY, minZ, maxZ, 112, 224, 250, 255);
+                lines.lineZ(x + sweepHalfWidth, fieldY, minZ, maxZ, 112, 224, 250, 255);
             }
         }
     }
 
     private void renderCornerPillars(
-            PoseStack.Pose pose,
-            VertexConsumer lines,
+            ExcavatorLineGeometry lines,
             float minX,
             float maxX,
             float minZ,
@@ -485,15 +279,14 @@ public class ExcavatorForceFieldRenderer implements BlockEntityRenderer<Excavato
             float fieldY,
             ForceFieldLod lod
     ) {
-        renderCornerPillar(pose, lines, minX, minZ, bottomY, fieldY, lod);
-        renderCornerPillar(pose, lines, maxX, minZ, bottomY, fieldY, lod);
-        renderCornerPillar(pose, lines, minX, maxZ, bottomY, fieldY, lod);
-        renderCornerPillar(pose, lines, maxX, maxZ, bottomY, fieldY, lod);
+        renderCornerPillar(lines, minX, minZ, bottomY, fieldY, lod);
+        renderCornerPillar(lines, maxX, minZ, bottomY, fieldY, lod);
+        renderCornerPillar(lines, minX, maxZ, bottomY, fieldY, lod);
+        renderCornerPillar(lines, maxX, maxZ, bottomY, fieldY, lod);
     }
 
     private void renderCornerPillar(
-            PoseStack.Pose pose,
-            VertexConsumer lines,
+            ExcavatorLineGeometry lines,
             float x,
             float z,
             float bottomY,
@@ -501,313 +294,39 @@ public class ExcavatorForceFieldRenderer implements BlockEntityRenderer<Excavato
             ForceFieldLod lod
     ) {
         if (lod == ForceFieldLod.FAR) {
-            lineY(pose, lines, x, bottomY, fieldY, z, 220, 255, 255, 255);
-            lineY(
-                    pose, lines,
-                    x + preparedPillarOuterRadius,
-                    bottomY, fieldY,
-                    z + preparedPillarOuterRadius,
-                    64, 181, 204, 255
-            );
+            lines.lineY(x, bottomY, fieldY, z, 220, 255, 255, 255);
             return;
         }
 
-        float outerRadius = preparedPillarOuterRadius;
-        int outerGreen = Math.max(188, preparedPillarOuterGreen);
-        lineY(pose, lines, x - outerRadius, bottomY, fieldY, z - outerRadius, 72, outerGreen, 255, 255);
-        lineY(pose, lines, x + outerRadius, bottomY, fieldY, z - outerRadius, 72, outerGreen, 255, 255);
-        lineY(pose, lines, x + outerRadius, bottomY, fieldY, z + outerRadius, 72, outerGreen, 255, 255);
-        lineY(pose, lines, x - outerRadius, bottomY, fieldY, z + outerRadius, 72, outerGreen, 255, 255);
+        for (int i = 0; i < preparedOuterCorners.length; i += 2) {
+            lines.lineY(x + preparedOuterCorners[i], bottomY, fieldY, z + preparedOuterCorners[i + 1], 72, 200, 255, 255);
+        }
 
         if (lod == ForceFieldLod.MID) {
-            lineY(pose, lines, x, bottomY, fieldY, z, 220, 255, 255, 255);
-            renderPillarNode(pose, lines, x, fieldY, z, preparedPillarNodeRadius, 198, 246, 250, 255);
+            lines.lineY(x, bottomY, fieldY, z, 220, 255, 255, 255);
             return;
         }
 
-        float coreRadius = preparedPillarCoreRadius;
-        lineY(pose, lines, x - coreRadius, bottomY, fieldY, z - coreRadius, 220, 255, 255, 255);
-        lineY(pose, lines, x + coreRadius, bottomY, fieldY, z - coreRadius, 220, 255, 255, 255);
-        lineY(pose, lines, x + coreRadius, bottomY, fieldY, z + coreRadius, 220, 255, 255, 255);
-        lineY(pose, lines, x - coreRadius, bottomY, fieldY, z + coreRadius, 220, 255, 255, 255);
-
-        renderPillarNode(pose, lines, x, bottomY, z, preparedPillarNodeRadius, 198, 248, 255, 255);
-        renderPillarNode(pose, lines, x, fieldY, z, preparedPillarNodeRadius, 198, 248, 255, 255);
-    }
-
-    private static void renderPillarNode(
-            PoseStack.Pose pose,
-            VertexConsumer lines,
-            float x,
-            float y,
-            float z,
-            float radius,
-            int red,
-            int green,
-            int blue,
-            int alpha
-    ) {
-        lineX(pose, lines, x - radius, x + radius, y, z, red, green, blue, alpha);
-        lineY(pose, lines, x, y - radius, y + radius, z, red, green, blue, alpha);
-        lineZ(pose, lines, x, y, z - radius, z + radius, red, green, blue, alpha);
+        for (int i = 0; i < preparedCoreCorners.length; i += 2) {
+            lines.lineY(x + preparedCoreCorners[i], bottomY, fieldY, z + preparedCoreCorners[i + 1], 220, 255, 255, 255);
+        }
     }
 
     private static void renderEmitterBeam(
-            PoseStack.Pose pose,
-            VertexConsumer lines,
+            ExcavatorLineGeometry lines,
             float fieldY,
             ForceFieldLod lod
     ) {
         if (lod != ForceFieldLod.FULL) {
-            lineY(pose, lines, 0.5F, 1.0F, fieldY, 0.5F, 166, 230, 238, 255);
+            lines.lineY(0.5F, 1.0F, fieldY, 0.5F, 166, 230, 238, 255);
             return;
         }
 
         final float min = 0.47F;
         final float max = 0.53F;
-        lineY(pose, lines, min, 1.0F, fieldY, min, 134, 240, 255, 255);
-        lineY(pose, lines, max, 1.0F, fieldY, min, 134, 240, 255, 255);
-        lineY(pose, lines, max, 1.0F, fieldY, max, 134, 240, 255, 255);
-        lineY(pose, lines, min, 1.0F, fieldY, max, 134, 240, 255, 255);
-    }
-
-    /**
-     * Stable per-laser hash used only for distance LOD density thinning. Using
-     * source coordinates + start time keeps the decision fixed for the complete
-     * lifetime of a laser and avoids frame-to-frame popping as list indices move.
-     */
-    private static int laserDensityHash(ExcavatorClientVisuals.LaserVisual laser) {
-        long h = laser.startGameTime();
-        h ^= (long) Float.floatToRawIntBits(laser.localX()) * 0x9E3779B97F4A7C15L;
-        h ^= (long) Float.floatToRawIntBits(laser.localZ()) * 0xC2B2AE3D27D4EB4FL;
-        h ^= (long) Float.floatToRawIntBits(laser.localBottomY()) * 0x165667B19E3779F9L;
-        h ^= h >>> 33;
-        h *= 0xff51afd7ed558ccdL;
-        h ^= h >>> 33;
-        return (int) h;
-    }
-
-    private static boolean shouldRenderMidLaser(ExcavatorClientVisuals.LaserVisual laser) {
-        return Math.floorMod(laserDensityHash(laser), 3) != 0;
-    }
-
-    private static boolean shouldRenderFarLaser(ExcavatorClientVisuals.LaserVisual laser) {
-        return (laserDensityHash(laser) & 1) == 0;
-    }
-
-    private void renderLaser(
-            ExcavatorClientVisuals.LaserVisual laser,
-            double renderGameTime,
-            float topY,
-            PoseStack.Pose pose,
-            VertexConsumer lines
-    ) {
-        float x = laser.localX();
-        float z = laser.localZ();
-        float bottomY = laser.localBottomY();
-
-        float progress = Mth.clamp(
-                (float) (renderGameTime - laser.startGameTime()) * laser.invDurationTicks(),
-                0.0F,
-                1.0F
-        );
-
-        float pulse = 0.5F + 0.5F * Mth.sin(progress * LASER_PULSE_ANGULAR_SCALE);
-        float outerRadius = 0.038F + 0.010F * pulse;
-
-        int outerGreen = Mth.clamp((int) ((0.82F + 0.12F * pulse) * 255.0F), 0, 255);
-
-        // All beam geometry is opaque. Keep the outer cyan lines bright enough
-        // to remain readable against the field.
-        lineY(pose, lines, x - outerRadius, bottomY, topY, z - outerRadius, 94, outerGreen, 255, 255);
-        lineY(pose, lines, x + outerRadius, bottomY, topY, z - outerRadius, 94, outerGreen, 255, 255);
-        lineY(pose, lines, x + outerRadius, bottomY, topY, z + outerRadius, 94, outerGreen, 255, 255);
-        lineY(pose, lines, x - outerRadius, bottomY, topY, z + outerRadius, 94, outerGreen, 255, 255);
-
-        // A single centered white line is enough for the close core. Besides
-        // looking cleaner, this removes three otherwise redundant full-laser lines.
-        lineY(pose, lines, x, bottomY - 0.02F, topY + 0.02F, z, 224, 255, 255, 255);
-
-
-    }
-
-    /**
-     * Medium-distance laser LOD: three vertical lines in one camera-facing
-     * plane (cyan / core / cyan). The colors intentionally use the exact
-     * corona/core palette of the full laser for the current animation frame.
-     */
-    private static void renderMidDistanceLaser(
-            ExcavatorClientVisuals.LaserVisual laser,
-            double renderGameTime,
-            float topY,
-            BlockPos origin,
-            Vec3 cameraPos,
-            PoseStack.Pose pose,
-            VertexConsumer opaqueLines
-    ) {
-        float x = laser.localX();
-        float z = laser.localZ();
-        float bottomY = laser.localBottomY();
-
-        double worldX = origin.getX() + x;
-        double worldZ = origin.getZ() + z;
-        double toLaserX = worldX - cameraPos.x;
-        double toLaserZ = worldZ - cameraPos.z;
-        double horizontalLength = Math.sqrt(toLaserX * toLaserX + toLaserZ * toLaserZ);
-
-        float rightX;
-        float rightZ;
-        if (horizontalLength > 1.0E-5D) {
-            rightX = (float) (-toLaserZ / horizontalLength);
-            rightZ = (float) (toLaserX / horizontalLength);
-        } else {
-            rightX = 1.0F;
-            rightZ = 0.0F;
-        }
-
-        float progress = Mth.clamp(
-                (float) (renderGameTime - laser.startGameTime()) * laser.invDurationTicks(),
-                0.0F,
-                1.0F
-        );
-        float pulse = 0.5F + 0.5F * Mth.sin(progress * LASER_PULSE_ANGULAR_SCALE);
-        int coronaGreen = Mth.clamp((int) ((0.75F + 0.15F * pulse) * 255.0F), 0, 255);
-
-        float offsetX = rightX * MEDIUM_LASER_SIDE_OFFSET;
-        float offsetZ = rightZ * MEDIUM_LASER_SIDE_OFFSET;
-        int opaqueSideGreen = Math.max(178, coronaGreen * 4 / 5);
-
-        lineY(pose, opaqueLines, x - offsetX, bottomY, topY, z - offsetZ, 78, opaqueSideGreen, 228, 255);
-        lineY(pose, opaqueLines, x + offsetX, bottomY, topY, z + offsetZ, 78, opaqueSideGreen, 228, 255);
-        lineY(pose, opaqueLines, x, bottomY - 0.02F, topY + 0.02F, z, 224, 255, 255, 255);
-    }
-
-    /**
-     * Ultra-distant laser LOD: a single vertical core line. It uses the exact
-     * full-laser core color and avoids camera-facing calculations entirely.
-     */
-    private static void renderFarDistanceLaser(
-            ExcavatorClientVisuals.LaserVisual laser,
-            float topY,
-            PoseStack.Pose pose,
-            VertexConsumer lines
-    ) {
-        lineY(
-                pose, lines,
-                laser.localX(),
-                laser.localBottomY() - 0.02F,
-                topY + 0.02F,
-                laser.localZ(),
-                224, 255, 255, 255
-        );
-    }
-
-    private static void lineX(
-            PoseStack.Pose pose,
-            VertexConsumer consumer,
-            float minX,
-            float maxX,
-            float y,
-            float z,
-            int red,
-            int green,
-            int blue,
-            int alpha
-    ) {
-        lineVertex(pose, consumer, minX, y, z, red, green, blue, alpha, 1.0F, 0.0F, 0.0F);
-        lineVertex(pose, consumer, maxX, y, z, red, green, blue, alpha, 1.0F, 0.0F, 0.0F);
-    }
-
-    private static void lineY(
-            PoseStack.Pose pose,
-            VertexConsumer consumer,
-            float x,
-            float minY,
-            float maxY,
-            float z,
-            int red,
-            int green,
-            int blue,
-            int alpha
-    ) {
-        lineVertex(pose, consumer, x, minY, z, red, green, blue, alpha, 0.0F, 1.0F, 0.0F);
-        lineVertex(pose, consumer, x, maxY, z, red, green, blue, alpha, 0.0F, 1.0F, 0.0F);
-    }
-
-    private static void lineZ(
-            PoseStack.Pose pose,
-            VertexConsumer consumer,
-            float x,
-            float y,
-            float minZ,
-            float maxZ,
-            int red,
-            int green,
-            int blue,
-            int alpha
-    ) {
-        lineVertex(pose, consumer, x, y, minZ, red, green, blue, alpha, 0.0F, 0.0F, 1.0F);
-        lineVertex(pose, consumer, x, y, maxZ, red, green, blue, alpha, 0.0F, 0.0F, 1.0F);
-    }
-
-    private static void lineVertex(
-            PoseStack.Pose pose,
-            VertexConsumer consumer,
-            float x,
-            float y,
-            float z,
-            int red,
-            int green,
-            int blue,
-            int alpha,
-            float normalX,
-            float normalY,
-            float normalZ
-    ) {
-        consumer.addVertex(pose, x, y, z)
-                .setColor(red, green, blue, alpha)
-                .setNormal(pose, normalX, normalY, normalZ)
-                .setLineWidth(1.0F);
-    }
-
-    public AABB getRenderBoundingBox(ExcavatorBlockEntity blockEntity) {
-        BlockPos pos = blockEntity.getBlockPos();
-        ExcavatorArea area = resolveRenderArea(blockEntity, findOpenExcavatorMenu(blockEntity));
-
-        // Exact complete-effect hull. The persistent field outline always reaches the
-        // force-field plane, while active laser/transport segments remain inside the
-        // same excavation-region + excavator-block hull.
-        double minX = Math.min(area.min().getX(), pos.getX());
-        double minY = Math.min(area.min().getY(), pos.getY());
-        double minZ = Math.min(area.min().getZ(), pos.getZ());
-        double maxX = Math.max(area.max().getX() + 1.0D, pos.getX() + 1.0D);
-        double maxZ = Math.max(area.max().getZ() + 1.0D, pos.getZ() + 1.0D);
-
-        double maxY = Math.max(pos.getY() + 1.0D, blockEntity.getForceFieldY() + 1.0D);
-
-        return new AABB(
-                minX - WHOLE_EFFECT_HULL_PADDING,
-                minY - WHOLE_EFFECT_HULL_PADDING,
-                minZ - WHOLE_EFFECT_HULL_PADDING,
-                maxX + WHOLE_EFFECT_HULL_PADDING,
-                maxY + WHOLE_EFFECT_HULL_PADDING,
-                maxZ + WHOLE_EFFECT_HULL_PADDING
-        );
-    }
-
-    private static boolean shouldClearOffscreenTransportCache(BlockPos pos, long gameTime) {
-        long key = pos.asLong();
-        long mixed = key ^ (key >>> 17) ^ (key >>> 37);
-        return ((gameTime + mixed) & OFFSCREEN_TRANSPORT_CACHE_CLEANUP_MASK) == 0L;
-    }
-
-    @Override
-    public boolean shouldRenderOffScreen() {
-        return true;
-    }
-
-    @Override
-    public int getViewDistance() {
-        return LaserExcavatorClientConfig.RENDER_DISTANCE.get();
+        lines.lineY(min, 1.0F, fieldY, min, 134, 240, 255, 255);
+        lines.lineY(max, 1.0F, fieldY, min, 134, 240, 255, 255);
+        lines.lineY(max, 1.0F, fieldY, max, 134, 240, 255, 255);
+        lines.lineY(min, 1.0F, fieldY, max, 134, 240, 255, 255);
     }
 }
