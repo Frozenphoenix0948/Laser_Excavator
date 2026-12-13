@@ -2,7 +2,9 @@ package de.balto.laserexcavator.screen;
 
 import de.balto.laserexcavator.block.blockentities.ExcavatorBlockEntity;
 import de.balto.laserexcavator.block.excavator.ExcavatorScanState;
+import de.balto.laserexcavator.block.excavator.ExcavatorExcavationPattern;
 import de.balto.laserexcavator.block.excavator.ExcavatorSolarManager;
+import net.minecraft.util.Mth;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.EditBox;
@@ -19,16 +21,11 @@ import java.util.List;
 
 import static de.balto.laserexcavator.screen.ExcavatorUiStyle.*;
 
-/**
- * This class contains the general screen of the Mod and takes care
- * of the UI graphics.
- */
-
 public class ExcavatorScreen extends AbstractContainerScreen<ExcavatorMenu> {
-    private int filterSkipStatusTicks;
     private static final int ENERGY_EMPTY = 0xFF35171B;
     private static final int ENERGY_FILL = 0xFFE34F55;
     private static final int ENERGY_HIGHLIGHT = 0xFFFF8589;
+    private static final int ENERGY_LIMIT_MARKER = 0xFFFFD477;
     private static final int FUEL_BAR_EMPTY = 0xFF2A3038;
     private static final int FUEL_BAR_FILL = 0xFFE28A35;
     private static final int FUEL_BAR_HIGHLIGHT = 0xFFFFB45C;
@@ -112,7 +109,15 @@ public class ExcavatorScreen extends AbstractContainerScreen<ExcavatorMenu> {
     private ExcavatorStyledButton scanButton;
     private ExcavatorStyledButton excavationButton;
     private ExcavatorStyledButton filterButton;
+    private ExcavatorStyledButton miningPatternButton;
     private final ExcavatorFilterPanel filterPanel;
+    private boolean networkFuelOpen;
+    private boolean networkFuelDragging;
+    private int networkFuelDragValue = -1;
+    private int networkFuelPendingValue = -1;
+    private boolean energyLimitDragging;
+    private int energyLimitDragValue;
+    private int energyLimitPendingValue = -1;
 
     private static final int FILTER_BUTTON_MARGIN = 2;
     private static final int FILTER_BUTTON_W = 11;
@@ -121,11 +126,25 @@ public class ExcavatorScreen extends AbstractContainerScreen<ExcavatorMenu> {
     private static final int SETTINGS_BUTTON_W = 11;
     private static final int SETTINGS_BUTTON_X = GUI_WIDTH - GAP - FILTER_BUTTON_MARGIN - SETTINGS_BUTTON_W;
     private static final int FILTER_BUTTON_X = SETTINGS_BUTTON_X - FILTER_BUTTON_W - 3;
+    private static final int MINING_PATTERN_BUTTON_W = FILTER_BUTTON_W;
+    private static final int MINING_PATTERN_BUTTON_X = FILTER_BUTTON_X - MINING_PATTERN_BUTTON_W - 3;
+    private static final int NETWORK_FUEL_BUTTON_X = UPGRADE_X - 1;
+    private static final int NETWORK_FUEL_BUTTON_W = 7;
+    private static final int NETWORK_FUEL_BUTTON_H = 18;
+    private static final int NETWORK_FUEL_PANEL_W = 76;
+    private static final int NETWORK_FUEL_PANEL_H = 55;
+    private static final int NETWORK_FUEL_PANEL_X = UPGRADE_X - NETWORK_FUEL_PANEL_W - 5;
+    private static final int NETWORK_FUEL_SLOT_X = 10;
+    private static final int NETWORK_FUEL_SLOT_Y = 19;
+    private static final int NETWORK_FUEL_SLOT_STEP = 20;
+    private static final int NETWORK_FUEL_SLIDER_X = NETWORK_FUEL_SLOT_X;
+    private static final int NETWORK_FUEL_SLIDER_Y = 42;
+    private static final int NETWORK_FUEL_SLIDER_W = NETWORK_FUEL_SLOT_STEP * 2 + 13;
 
     public ExcavatorScreen(ExcavatorMenu menu, Inventory inventory, Component title) {
         super(menu, inventory, title);
-        imageWidth = GUI_WIDTH;
-        imageHeight = GUI_HEIGHT;
+        this.imageWidth = GUI_WIDTH;
+        this.imageHeight = GUI_HEIGHT;
         titleLabelX = 10;
         titleLabelY = 8;
         inventoryLabelY = 1000;
@@ -138,8 +157,6 @@ public class ExcavatorScreen extends AbstractContainerScreen<ExcavatorMenu> {
 
     @Override
     protected void init() {
-        imageWidth = GUI_WIDTH;
-        imageHeight = GUI_HEIGHT;
         super.init();
 
         configurationFields.clear();
@@ -155,6 +172,13 @@ public class ExcavatorScreen extends AbstractContainerScreen<ExcavatorMenu> {
         excavationButton = addRenderableWidget(ExcavatorStyledButton.text(
                 leftPos + ACTION_X + ACTION_BUTTON_WIDTH + GAP, topPos + ACTION_Y, ACTION_BUTTON_WIDTH, ACTION_HEIGHT,
                 Component.literal("Start Excavation"), button -> pressMenuButton(ExcavatorMenu.BUTTON_TOGGLE_EXCAVATION)
+        ));
+
+        miningPatternButton = addRenderableWidget(ExcavatorStyledButton.pattern(
+                leftPos + MINING_PATTERN_BUTTON_X, topPos + FILTER_BUTTON_Y,
+                MINING_PATTERN_BUTTON_W, FILTER_BUTTON_H,
+                button -> pressMenuButton(ExcavatorMenu.BUTTON_TOGGLE_EXCAVATION_PATTERN),
+                () -> menu.getExcavationPattern() == ExcavatorExcavationPattern.LAYERS
         ));
 
         filterButton = addRenderableWidget(ExcavatorStyledButton.filter(
@@ -178,7 +202,7 @@ public class ExcavatorScreen extends AbstractContainerScreen<ExcavatorMenu> {
                 18,
                 Component.empty());
         field.setValue(Integer.toString(value));
-        field.setFilter(this::isDigitsOnly);
+        field.setFilter(text -> text.chars().allMatch(Character::isDigit));
         field.setMaxLength(4);
         field.setTextColor(TEXT);
         field.setTextColorUneditable(MUTED);
@@ -187,21 +211,12 @@ public class ExcavatorScreen extends AbstractContainerScreen<ExcavatorMenu> {
         return field;
     }
 
-    private boolean isDigitsOnly(String value) {
-        return value.chars().allMatch(Character::isDigit);
-    }
-
     private boolean isParsableNumber(String value) {
         return !value.isBlank() && value.chars().allMatch(Character::isDigit);
     }
 
     private boolean hasUnsavedSelection(EditBox field) {
-        if (!isParsableNumber(field.getValue())) return false;
-        try {
-            return Integer.parseInt(field.getValue()) != selectionValue(field);
-        } catch (NumberFormatException ignored) {
-            return false;
-        }
+        return isParsableNumber(field.getValue()) && Integer.parseInt(field.getValue()) != selectionValue(field);
     }
 
     private int selectionValue(EditBox field) {
@@ -213,17 +228,8 @@ public class ExcavatorScreen extends AbstractContainerScreen<ExcavatorMenu> {
                 : field == heightField ? ExcavatorMenu.DATA_HEIGHT
                 : ExcavatorMenu.DATA_LENGTH;
 
-        int requested;
-        try {
-            requested = Integer.parseInt(text);
-        } catch (NumberFormatException ignored) {
-            return;
-        }
-
-        int currentValue = selectionValue(field);
-        if (requested == currentValue) {
-            return;
-        }
+        int requested = Integer.parseInt(text);
+        if (requested == selectionValue(field)) return;
 
         Minecraft minecraft = Minecraft.getInstance();
         if (minecraft.player == null || minecraft.gameMode == null) return;
@@ -273,21 +279,14 @@ public class ExcavatorScreen extends AbstractContainerScreen<ExcavatorMenu> {
     private void updateControls() {
         ExcavatorScanState state = menu.getScanState();
         boolean overheating = menu.isOverheating();
-        boolean busy = state == ExcavatorScanState.SCANNING
-                || state == ExcavatorScanState.EXCAVATING
-                || state == ExcavatorScanState.STORAGE_FULL
-                || menu.getPendingItemCount() > 0;
+        boolean busy = menu.isUpgradeConfigurationLocked();
 
         for (EditBox field : configurationFields) {
             field.setEditable(!busy);
             field.setTextColor(busy ? MUTED : TEXT);
         }
 
-        scanButton.active = !overheating
-                && state != ExcavatorScanState.SCANNING
-                && state != ExcavatorScanState.EXCAVATING
-                && state != ExcavatorScanState.STORAGE_FULL
-                && menu.getPendingItemCount() == 0;
+        scanButton.active = !overheating && !busy;
 
         if (overheating) {
             scanButton.setMessage(Component.literal("Overheated"));
@@ -305,6 +304,8 @@ public class ExcavatorScreen extends AbstractContainerScreen<ExcavatorMenu> {
                 case COMPLETE -> "Scan Again";
             }));
         }
+
+        miningPatternButton.active = !busy;
 
         filterButton.visible = menu.getFilterCapacity() > 0;
         filterButton.active = filterButton.visible && !busy;
@@ -324,9 +325,7 @@ public class ExcavatorScreen extends AbstractContainerScreen<ExcavatorMenu> {
         super.containerTick();
         syncFieldsFromMenu();
         updateControls();
-        if (menu.getScanState() != ExcavatorScanState.EXCAVATING || menu.isWaitingForEnergy()) filterSkipStatusTicks = 0;
-        else if (menu.isSkippingFilteredBlocks()) filterSkipStatusTicks = 40;
-        else if (filterSkipStatusTicks > 0) filterSkipStatusTicks--;
+        if (!menu.hasNetworkStorage()) networkFuelOpen = false;
     }
 
     @Override
@@ -334,46 +333,37 @@ public class ExcavatorScreen extends AbstractContainerScreen<ExcavatorMenu> {
         int x = leftPos;
         int y = topPos;
 
-        graphics.fill(x, y, x + imageWidth, y + imageHeight, FRAME);
-        graphics.fill(x + 2, y + 2, x + imageWidth - 2, y + imageHeight - 2, PANEL_BG);
+        drawPanel(graphics, x, y, x + imageWidth, y + imageHeight, 2, PANEL_BG);
 
-        graphics.fill(x + GAP, y + TITLE_BAR_Y, x + imageWidth - GAP, y + TITLE_BAR_Y + TITLE_BAR_HEIGHT, FRAME);
-        graphics.fill(x + GAP + 1, y + TITLE_BAR_Y + 1, x + imageWidth - GAP - 1, y + TITLE_BAR_Y + TITLE_BAR_HEIGHT - 1, PANEL_HEADER);
+        drawPanel(graphics, x + GAP, y + TITLE_BAR_Y, x + imageWidth - GAP, y + TITLE_BAR_Y + TITLE_BAR_HEIGHT, 1, PANEL_HEADER);
 
-        drawProgress(graphics, x + ACTION_X, y + PROGRESS_Y, ACTION_WIDTH, 5, menu.getScanProgress());
+        drawMeter(graphics, x + ACTION_X, y + PROGRESS_Y, ACTION_WIDTH, 5, menu.getScanProgress(), PANEL_INNER, ACCENT, 0);
         if (menu.areRunningLimitsEnabled()) drawRunningLimitTile(graphics, x + LIMIT_TILE_X, y + LIMIT_TILE_Y);
 
-        graphics.fill(x + OUTPUT_PANEL_X, y + OUTPUT_PANEL_Y, x + OUTPUT_PANEL_RIGHT, y + OUTPUT_PANEL_BOTTOM, FRAME);
-        graphics.fill(x + OUTPUT_PANEL_X + 2, y + OUTPUT_PANEL_Y + 2, x + OUTPUT_PANEL_RIGHT - 2, y + OUTPUT_PANEL_BOTTOM - 2, PANEL_INNER);
+        drawPanel(graphics, x + OUTPUT_PANEL_X, y + OUTPUT_PANEL_Y, x + OUTPUT_PANEL_RIGHT, y + OUTPUT_PANEL_BOTTOM, 2, PANEL_INNER);
         drawEnergyBar(graphics, x + ENERGY_BAR_X, y + ENERGY_BAR_Y, ENERGY_BAR_W, ENERGY_BAR_H);
         drawSlotGrid(graphics, x + OUTPUT_GRID_X, y + OUTPUT_GRID_Y,
-                ExcavatorBlockEntity.OUTPUT_COLUMNS, ExcavatorBlockEntity.OUTPUT_ROWS);
+                ExcavatorBlockEntity.OUTPUT_COLUMNS, ExcavatorBlockEntity.OUTPUT_ROWS, SLOT_STEP);
+        if (menu.hasNetworkStorage()) graphics.fill(x + OUTPUT_GRID_X - 1, y + OUTPUT_GRID_Y - 1,
+                x + OUTPUT_GRID_RIGHT, y + OUTPUT_GRID_Y + ExcavatorBlockEntity.OUTPUT_ROWS * SLOT_STEP, 0xBD242A33);
 
-        graphics.fill(x + PLAYER_PANEL_X, y + PLAYER_PANEL_Y, x + PLAYER_PANEL_RIGHT, y + PLAYER_PANEL_BOTTOM, FRAME);
-        graphics.fill(x + PLAYER_PANEL_X + 2, y + PLAYER_PANEL_Y + 2, x + PLAYER_PANEL_RIGHT - 2, y + PLAYER_PANEL_BOTTOM - 2, PANEL_INNER);
-        drawSlotGrid(graphics, x + PLAYER_GRID_X, y + PLAYER_GRID_Y, 9, 3);
-        drawSlotGrid(graphics, x + PLAYER_GRID_X, y + PLAYER_HOTBAR_Y, 9, 1);
+        drawPanel(graphics, x + PLAYER_PANEL_X, y + PLAYER_PANEL_Y, x + PLAYER_PANEL_RIGHT, y + PLAYER_PANEL_BOTTOM, 2, PANEL_INNER);
+        drawSlotGrid(graphics, x + PLAYER_GRID_X, y + PLAYER_GRID_Y, 9, 3, SLOT_STEP);
+        drawSlotGrid(graphics, x + PLAYER_GRID_X, y + PLAYER_HOTBAR_Y, 9, 1, SLOT_STEP);
 
         boolean fuelEnabled = menu.isFuelSlotEnabled();
         int modPanelY = fuelEnabled ? MOD_PANEL_Y_WITH_FUEL : MOD_PANEL_Y_NO_FUEL;
-        int upgradeY = fuelEnabled ? UPGRADE_Y_WITH_FUEL : UPGRADE_Y_NO_FUEL;
 
         if (fuelEnabled) {
-            graphics.fill(x + FUEL_PANEL_X, y + FUEL_PANEL_Y, x + FUEL_PANEL_RIGHT, y + FUEL_PANEL_BOTTOM, FRAME);
-            graphics.fill(x + FUEL_PANEL_X + 2, y + FUEL_PANEL_Y + 2,
-                    x + FUEL_PANEL_RIGHT - 2, y + FUEL_PANEL_BOTTOM - 2, PANEL_INNER);
+            drawPanel(graphics, x + FUEL_PANEL_X, y + FUEL_PANEL_Y, x + FUEL_PANEL_RIGHT, y + FUEL_PANEL_BOTTOM, 2, PANEL_INNER);
             drawSlot(graphics, x + FUEL_X, y + FUEL_Y);
             drawFuelProgressBar(graphics, x + FUEL_X - 1, y + FUEL_BAR_Y);
         }
 
-        graphics.fill(x + MOD_PANEL_X, y + modPanelY, x + MOD_PANEL_RIGHT, y + MOD_PANEL_BOTTOM, FRAME);
-        graphics.fill(x + MOD_PANEL_X + 2, y + modPanelY + 2, x + MOD_PANEL_RIGHT - 2, y + MOD_PANEL_BOTTOM - 2, PANEL_INNER);
+        drawPanel(graphics, x + MOD_PANEL_X, y + modPanelY, x + MOD_PANEL_RIGHT, y + MOD_PANEL_BOTTOM, 2, PANEL_INNER);
         graphics.fill(x + MOD_PANEL_X + 2, y + modPanelY + 2, x + MOD_PANEL_RIGHT - 2, y + modPanelY + 14, PANEL_HEADER);
 
-        for (int slot = 0; slot < menu.getUpgradeSlotCount(); slot++) {
-            drawSlot(graphics, x + UPGRADE_X, y + upgradeY + slot * SLOT_STEP);
-        }
-
+        drawSlotGrid(graphics, x + UPGRADE_X, y + upgradeY(), 1, menu.getUpgradeSlotCount(), SLOT_STEP);
     }
 
     @Override
@@ -388,25 +378,25 @@ public class ExcavatorScreen extends AbstractContainerScreen<ExcavatorMenu> {
         drawCenteredScaledString(graphics, status, GUI_WIDTH / 2.0F, STATUS_Y, statusColor(), STATUS_SCALE);
 
         drawScaledString(graphics, "OUTPUT", OUTPUT_GRID_X, OUTPUT_PANEL_Y + 5, TEXT, LABEL_SCALE);
-        int modPanelY = menu.isFuelSlotEnabled() ? MOD_PANEL_Y_WITH_FUEL : MOD_PANEL_Y_NO_FUEL;
-        drawCenteredScaledString(graphics, "MOD", (MOD_PANEL_X + MOD_PANEL_RIGHT) / 2.0F, modPanelY + 5, GOLD, LABEL_SCALE);
+        if (menu.hasNetworkStorage()) {
+            float cx = (OUTPUT_GRID_X + OUTPUT_GRID_RIGHT) / 2.0F;
+            drawCenteredScaledString(graphics, "Items transferred directly", cx, OUTPUT_GRID_Y + 17, GOLD, .75F);
+            drawCenteredScaledString(graphics, "to network storage", cx, OUTPUT_GRID_Y + 28, MUTED, .75F);
+        }
+        drawCenteredScaledString(graphics, "MOD", (MOD_PANEL_X + MOD_PANEL_RIGHT) / 2.0F,
+                (menu.isFuelSlotEnabled() ? MOD_PANEL_Y_WITH_FUEL : MOD_PANEL_Y_NO_FUEL) + 5, GOLD, LABEL_SCALE);
         drawScaledString(graphics, "INVENTORY", PLAYER_GRID_X, PLAYER_PANEL_Y + 5, TEXT, LABEL_SCALE);
     }
 
-    private int runningLimitColor() {
-        int active = menu.getRunningLimitActive(menu.getRunningLimitTier()), allowed = menu.getRunningLimitAllowed(menu.getRunningLimitTier());
-        return active >= allowed ? ERROR : active > 0 && active * 2 >= allowed ? WARNING : GOOD;
-    }
-
     private void drawRunningLimitTile(GuiGraphics graphics, int x, int y) {
-        int color = runningLimitColor();
-        graphics.fill(x, y, x + LIMIT_TILE_W, y + LIMIT_TILE_H, FRAME);
-        graphics.fill(x + 1, y + 1, x + LIMIT_TILE_W - 1, y + LIMIT_TILE_H - 1, PANEL_HEADER);
+        int active = menu.getRunningLimitActive(menu.getRunningLimitTier()), allowed = menu.getRunningLimitAllowed(menu.getRunningLimitTier());
+        int color = active >= allowed ? ERROR : active > 0 && active * 2 >= allowed ? WARNING : GOOD;
+        drawPanel(graphics, x, y, x + LIMIT_TILE_W, y + LIMIT_TILE_H, 1, PANEL_HEADER);
         graphics.fill(x + 2, y + 2, x + LIMIT_TILE_W - 2, y + LIMIT_TILE_H - 2, color);
     }
 
     private void renderRunningLimitTooltip(GuiGraphics graphics, int mouseX, int mouseY) {
-        if (!menu.areRunningLimitsEnabled() || !isInside(mouseX, mouseY, leftPos + LIMIT_TILE_X, topPos + LIMIT_TILE_Y, LIMIT_TILE_W, LIMIT_TILE_H)) return;
+        if (!menu.areRunningLimitsEnabled() || !inside(mouseX, mouseY, leftPos + LIMIT_TILE_X, topPos + LIMIT_TILE_Y, LIMIT_TILE_W, LIMIT_TILE_H)) return;
         List<Component> lines = new ArrayList<>();
         lines.add(Component.literal("Server limits active").withStyle(ChatFormatting.GOLD));
         lines.add(Component.literal("Your running excavators:").withStyle(ChatFormatting.GRAY));
@@ -420,7 +410,7 @@ public class ExcavatorScreen extends AbstractContainerScreen<ExcavatorMenu> {
 
     private void renderExcavationLimitTooltip(GuiGraphics graphics, int mouseX, int mouseY) {
         if (!menu.isRunningLimitReached(menu.getRunningLimitTier()) || (menu.getScanState() != ExcavatorScanState.READY || menu.isOverheating())
-                || !isInside(mouseX, mouseY, excavationButton.getX(), excavationButton.getY(), excavationButton.getWidth(), excavationButton.getHeight())) return;
+                || !inside(mouseX, mouseY, excavationButton.getX(), excavationButton.getY(), excavationButton.getWidth(), excavationButton.getHeight())) return;
         int tier = menu.getRunningLimitTier();
         graphics.renderComponentTooltip(font, List.of(
                 Component.literal("Running excavator limit reached").withStyle(ChatFormatting.RED),
@@ -428,20 +418,8 @@ public class ExcavatorScreen extends AbstractContainerScreen<ExcavatorMenu> {
                 Component.literal("Pause another excavator of this tier first.").withStyle(ChatFormatting.GRAY)), mouseX, mouseY);
     }
 
-    private void drawSlot(GuiGraphics graphics, int x, int y) {
-        ExcavatorUiStyle.drawSlot(graphics, x, y);
-    }
-
     private void drawFuelProgressBar(GuiGraphics graphics, int x, int y) {
-        graphics.fill(x, y, x + FUEL_BAR_W, y + FUEL_BAR_H, FRAME);
-        graphics.fill(x + 1, y + 1, x + FUEL_BAR_W - 1, y + FUEL_BAR_H - 1, FUEL_BAR_EMPTY);
-
-        int innerWidth = FUEL_BAR_W - 2;
-        int fill = Math.max(0, Math.min(innerWidth, Math.round(innerWidth * menu.getFuelBurnFraction())));
-        if (fill > 0) {
-            graphics.fill(x + 1, y + 1, x + 1 + fill, y + FUEL_BAR_H - 1, FUEL_BAR_FILL);
-            graphics.fill(x + 1, y + 1, x + 1 + fill, y + 2, FUEL_BAR_HIGHLIGHT);
-        }
+        drawMeter(graphics, x, y, FUEL_BAR_W, FUEL_BAR_H, menu.getFuelBurnFraction(), FUEL_BAR_EMPTY, FUEL_BAR_FILL, FUEL_BAR_HIGHLIGHT);
         drawSolarStatusIcon(graphics, x + FUEL_BAR_W - 5, y, menu.getSolarStatus());
     }
 
@@ -464,35 +442,37 @@ public class ExcavatorScreen extends AbstractContainerScreen<ExcavatorMenu> {
         }
     }
 
-    private void drawSlotGrid(GuiGraphics graphics, int x, int y, int columns, int rows) {
-        for (int row = 0; row < rows; row++) {
-            for (int col = 0; col < columns; col++) {
-                drawSlot(graphics, x + col * SLOT_STEP, y + row * SLOT_STEP);
-            }
-        }
-    }
-
-    private void drawProgress(GuiGraphics graphics, int x, int y, int width, int height, float progress) {
-        graphics.fill(x, y, x + width, y + height, FRAME);
-        graphics.fill(x + 1, y + 1, x + width - 1, y + height - 1, PANEL_INNER);
-        int fill = Math.max(0, Math.round((width - 2) * progress));
-        if (fill > 0) {
-            graphics.fill(x + 1, y + 1, x + 1 + fill, y + height - 1, ACCENT);
-        }
-    }
-
     private void drawEnergyBar(GuiGraphics graphics, int x, int y, int width, int height) {
-        graphics.fill(x, y, x + width, y + height, FRAME);
-        graphics.fill(x + 1, y + 1, x + width - 1, y + height - 1, ENERGY_EMPTY);
+        drawMeter(graphics, x, y, width, height, menu.getEnergyFraction(), ENERGY_EMPTY, ENERGY_FILL, ENERGY_HIGHLIGHT);
+        int marker = sliderMarker(x, width, displayedEnergyLimitPercent(), 100);
+        graphics.fill(marker - 1, y - 2, marker + 2, y + height + 2, FRAME);
+        graphics.fill(marker, y - 1, marker + 1, y + height + 1, ENERGY_LIMIT_MARKER);
+    }
 
-        int innerWidth = Math.max(0, width - 2);
-        int fill = Math.max(0, Math.round(innerWidth * menu.getEnergyFraction()));
-        if (fill > 0) {
-            graphics.fill(x + 1, y + 1, x + 1 + fill, y + height - 1, ENERGY_FILL);
-            if (height >= 4) {
-                graphics.fill(x + 1, y + 1, x + 1 + fill, y + 2, ENERGY_HIGHLIGHT);
-            }
+    private boolean isOverEnergyLimitSlider(double mx, double my) {
+        return !(showNetworkFuelPanel() && insideNetworkFuelPanel(mx, my))
+                && inside(mx, my, leftPos + ENERGY_BAR_X, topPos + ENERGY_BAR_Y - 3, ENERGY_BAR_W, ENERGY_BAR_H + 6);
+    }
+
+    private static int sliderValue(double mouseX, int left, int width, int maximum) {
+        return Mth.clamp((int) Math.round((mouseX - (left + 1)) * maximum / (width - 3.0)), 0, maximum);
+    }
+
+    private static int sliderMarker(int x, int width, int value, int maximum) {
+        return x + 1 + Math.round((width - 3) * value / (float) maximum);
+    }
+
+    private int energyLimitSliderValue(double mx) {
+        return sliderValue(mx, leftPos + ENERGY_BAR_X, ENERGY_BAR_W, 100);
+    }
+
+    private int displayedEnergyLimitPercent() {
+        if (energyLimitDragging) return energyLimitDragValue;
+        if (energyLimitPendingValue >= 0) {
+            if (menu.getEnergyLimitPercent() == energyLimitPendingValue) energyLimitPendingValue = -1;
+            else return energyLimitPendingValue;
         }
+        return menu.getEnergyLimitPercent();
     }
 
     private String statusText() {
@@ -510,7 +490,6 @@ public class ExcavatorScreen extends AbstractContainerScreen<ExcavatorMenu> {
             case READY -> "Ready  |  field Y " + menu.getForceFieldY() + transitText(pending);
             case EXCAVATING -> menu.isWaitingForEnergy()
                     ? "Waiting for energy  |  " + menu.getBlocksExcavated() + " removed" + transitText(pending)
-                    : filterSkipStatusTicks > 0 ? "Skipping filtered blocks" + transitText(pending)
                     : "Excavating  |  " + menu.getBlocksExcavated() + " removed" + transitText(pending);
             case STORAGE_FULL -> "Output full  |  waiting" + transitText(pending);
             case COMPLETE -> pending > 0
@@ -525,7 +504,7 @@ public class ExcavatorScreen extends AbstractContainerScreen<ExcavatorMenu> {
             case IDLE -> MUTED;
             case SCANNING -> WARNING;
             case READY, COMPLETE -> GOOD;
-            case EXCAVATING -> filterSkipStatusTicks > 0 ? WARNING : ACCENT;
+            case EXCAVATING -> ACCENT;
             case STORAGE_FULL -> ERROR;
         };
     }
@@ -543,37 +522,43 @@ public class ExcavatorScreen extends AbstractContainerScreen<ExcavatorMenu> {
     }
 
     private void renderLockedUpgradeIndicators(GuiGraphics graphics) {
-        graphics.flush();
-        graphics.pose().pushPose();
-        graphics.pose().translate(0, 0, 500);
 
-        int y = topPos + (menu.isFuelSlotEnabled() ? UPGRADE_Y_WITH_FUEL : UPGRADE_Y_NO_FUEL);
+        int y = topPos + upgradeY();
         for (int slot = 0; slot < menu.getUpgradeSlotCount(); slot++) {
             if (!menu.isUpgradeSlotLocked(slot)) continue;
             int x = leftPos + UPGRADE_X, sy = y + slot * SLOT_STEP;
             graphics.fill(x, sy, x + 16, sy + 16, LOCKED_OVERLAY);
             ExcavatorUiStyle.drawLock(graphics, x + 9, sy + 8, WARNING);
         }
-
-        graphics.pose().popPose();
-        graphics.flush();
     }
 
     private boolean isOverLockedUpgradeLock(double mouseX, double mouseY) {
         if (!menu.isUpgradeConfigurationLocked()) return false;
-        int y = topPos + (menu.isFuelSlotEnabled() ? UPGRADE_Y_WITH_FUEL : UPGRADE_Y_NO_FUEL);
+        int y = topPos + upgradeY();
         for (int slot = 0; slot < menu.getUpgradeSlotCount(); slot++) {
             if (!menu.isUpgradeSlotLocked(slot)) continue;
             int x = leftPos + UPGRADE_X, sy = y + slot * SLOT_STEP;
-            if (isInside(mouseX, mouseY, x + 8, sy + 7, 8, 9)) return true;
+            if (inside(mouseX, mouseY, x + 8, sy + 7, 8, 9)) return true;
         }
         return false;
+    }
+
+    private void renderMiningPatternTooltip(GuiGraphics graphics, int mouseX, int mouseY) {
+        if (!inside(mouseX, mouseY, miningPatternButton.getX(), miningPatternButton.getY(),
+                miningPatternButton.getWidth(), miningPatternButton.getHeight())) return;
+        graphics.renderComponentTooltip(font, List.of(
+                Component.literal("Mining pattern").withStyle(ChatFormatting.GOLD),
+                Component.literal(menu.getExcavationPattern() == ExcavatorExcavationPattern.LAYERS
+                        ? "Layers: highest level first; row-by-row from one corner."
+                        : "Random: choose among available columns." ).withStyle(ChatFormatting.GRAY),
+                Component.literal("Change when excavation is stopped.").withStyle(ChatFormatting.DARK_GRAY)
+        ), mouseX, mouseY);
     }
 
     private void renderConfigurationLockTooltip(GuiGraphics graphics, int mouseX, int mouseY) {
         if (!menu.isUpgradeConfigurationLocked()) return;
 
-        if (filterButton.visible && isInside(mouseX, mouseY, filterButton.getX(), filterButton.getY(),
+        if (filterButton.visible && inside(mouseX, mouseY, filterButton.getX(), filterButton.getY(),
                 filterButton.getWidth(), filterButton.getHeight())) {
             renderLockTooltip(graphics, mouseX, mouseY, "filter");
             return;
@@ -612,7 +597,7 @@ public class ExcavatorScreen extends AbstractContainerScreen<ExcavatorMenu> {
             if (!hasUnsavedSelection(field)) continue;
             int x = field.getX() + field.getWidth() - 12;
             int y = field.getY() + 5;
-            if (!isInside(mouseX, mouseY, x, y, 7, 8)) continue;
+            if (!inside(mouseX, mouseY, x, y, 7, 8)) continue;
             graphics.renderComponentTooltip(font, List.of(
                     Component.literal("Unsaved change").withStyle(ChatFormatting.GOLD),
                     Component.literal("Click outside to save it.").withStyle(ChatFormatting.GRAY)
@@ -622,16 +607,18 @@ public class ExcavatorScreen extends AbstractContainerScreen<ExcavatorMenu> {
     }
 
     private void renderEnergyTooltip(GuiGraphics graphics, int mouseX, int mouseY) {
-        int x = leftPos + ENERGY_BAR_X;
-        int y = topPos + ENERGY_BAR_Y;
-        if (!isInside(mouseX, mouseY, x, y, ENERGY_BAR_W, ENERGY_BAR_H)) return;
-
+        if (!isOverEnergyLimitSlider(mouseX, mouseY)) return;
+        int percent = displayedEnergyLimitPercent();
+        int maxCharge = percent == 0 ? 0 : (int) Math.max(1L, (long) menu.getEnergyCapacity() * percent / 100L);
         graphics.renderComponentTooltip(
                 font,
                 List.of(
                         Component.literal("Energy").withStyle(ChatFormatting.RED),
                         Component.literal(formatEnergy(menu.getEnergyStored()) + " / "
                                 + formatEnergy(menu.getEnergyCapacity()) + " FE").withStyle(ChatFormatting.GRAY),
+                        Component.literal("Charge limit: " + percent + "% (" + formatEnergy(maxCharge) + " FE)")
+                                .withStyle(ChatFormatting.GOLD),
+                        Component.literal("Drag the marker to change the limit.").withStyle(ChatFormatting.DARK_GRAY),
                         Component.literal("Current draw: " + formatEnergy(menu.getEnergyUsagePerTick()) + " FE/t")
                                 .withStyle(menu.getEnergyUsagePerTick() > 0 ? ChatFormatting.RED : ChatFormatting.DARK_GRAY),
                         Component.literal("Per block: " + formatEnergy(menu.getEnergyPerBlock()) + " FE")
@@ -646,7 +633,7 @@ public class ExcavatorScreen extends AbstractContainerScreen<ExcavatorMenu> {
         int status = menu.getSolarStatus();
         if (!menu.isFuelSlotEnabled() || status == ExcavatorSolarManager.STATUS_NONE) return;
         int x = leftPos + FUEL_X - 1 + FUEL_BAR_W - 5, y = topPos + FUEL_BAR_Y;
-        if (!isInside(mouseX, mouseY, x, y, 5, 5)) return;
+        if (!inside(mouseX, mouseY, x, y, 5, 5)) return;
         String text = switch (status) {
             case ExcavatorSolarManager.STATUS_ACTIVE -> "Solar: Active";
             case ExcavatorSolarManager.STATUS_NIGHT -> "Solar: Night";
@@ -665,8 +652,7 @@ public class ExcavatorScreen extends AbstractContainerScreen<ExcavatorMenu> {
                     Component.literal("Burnable items generate internal FE.").withStyle(ChatFormatting.GRAY)
             );
         } else if (hoveredSlot.x == UPGRADE_X) {
-            int upgradeY = menu.isFuelSlotEnabled() ? UPGRADE_Y_WITH_FUEL : UPGRADE_Y_NO_FUEL;
-            int offset = hoveredSlot.y - upgradeY;
+            int offset = hoveredSlot.y - upgradeY();
             if (offset >= 0 && offset % SLOT_STEP == 0 && offset / SLOT_STEP < menu.getUpgradeSlotCount()) {
                 tooltip = List.of(
                         Component.literal("Upgrade").withStyle(ChatFormatting.GOLD),
@@ -691,10 +677,6 @@ public class ExcavatorScreen extends AbstractContainerScreen<ExcavatorMenu> {
         }
     }
 
-    private static boolean isInside(double mouseX, double mouseY, int x, int y, int w, int h) {
-        return mouseX >= x && mouseX < x + w && mouseY >= y && mouseY < y + h;
-    }
-
     private static String formatEnergy(int value) {
         return String.format(java.util.Locale.ROOT, "%,d", Math.max(0, value));
     }
@@ -702,7 +684,7 @@ public class ExcavatorScreen extends AbstractContainerScreen<ExcavatorMenu> {
     int guiLeft() { return leftPos; }
     int guiTop() { return topPos; }
     void clearFilterButtonFocus() {
-        if (filterButton != null) filterButton.setFocused(false);
+        filterButton.setFocused(false);
     }
 
     void renderFilterInventory(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
@@ -716,10 +698,9 @@ public class ExcavatorScreen extends AbstractContainerScreen<ExcavatorMenu> {
                 graphics.renderItem(stack, slot.x, slot.y);
                 graphics.renderItemDecorations(font, stack, slot.x, slot.y);
             }
-            if (mouseX >= leftPos + slot.x && mouseX < leftPos + slot.x + 16
-                    && mouseY >= topPos + slot.y && mouseY < topPos + slot.y + 16) hoveredSlot = slot;
+            if (inside(mouseX, mouseY, leftPos + slot.x, topPos + slot.y, 16, 16)) hoveredSlot = slot;
         }
-        if (hoveredSlot != null) renderSlotHighlight(graphics, hoveredSlot.x, hoveredSlot.y, 0);
+        if (hoveredSlot != null) graphics.fill(hoveredSlot.x, hoveredSlot.y, hoveredSlot.x + 16, hoveredSlot.y + 16, 0x80FFFFFF);
         graphics.pose().popPose();
     }
 
@@ -727,22 +708,11 @@ public class ExcavatorScreen extends AbstractContainerScreen<ExcavatorMenu> {
         if (hoveredSlot != null) renderTooltip(graphics, mouseX, mouseY);
     }
 
-    boolean isFilterInventoryPosition(double mouseX, double mouseY) {
+    Slot filterInventorySlotAt(double mouseX, double mouseY) {
         for (Slot slot : menu.slots) {
-            if (!isPlayerInventorySlot(slot)) continue;
-            if (mouseX >= leftPos + slot.x && mouseX < leftPos + slot.x + 16
-                    && mouseY >= topPos + slot.y && mouseY < topPos + slot.y + 16) return true;
+            if (isPlayerInventorySlot(slot) && inside(mouseX, mouseY, leftPos + slot.x, topPos + slot.y, 16, 16)) return slot;
         }
-        return false;
-    }
-
-    ItemStack filterInventoryStackAt(double mouseX, double mouseY) {
-        for (Slot slot : menu.slots) {
-            if (!isPlayerInventorySlot(slot)) continue;
-            if (mouseX >= leftPos + slot.x && mouseX < leftPos + slot.x + 16
-                    && mouseY >= topPos + slot.y && mouseY < topPos + slot.y + 16) return slot.getItem();
-        }
-        return ItemStack.EMPTY;
+        return null;
     }
 
     private static boolean isPlayerInventorySlot(Slot slot) {
@@ -752,20 +722,175 @@ public class ExcavatorScreen extends AbstractContainerScreen<ExcavatorMenu> {
         return y >= 0 && y % SLOT_STEP == 0 && y / SLOT_STEP < 3 || slot.y == PLAYER_HOTBAR_Y;
     }
 
+    private int upgradeY() { return menu.isFuelSlotEnabled() ? UPGRADE_Y_WITH_FUEL : UPGRADE_Y_NO_FUEL; }
+
     private boolean isOverUpgradeSlot(double mouseX, double mouseY) {
-        int x = leftPos + UPGRADE_X;
-        int y = topPos + (menu.isFuelSlotEnabled() ? UPGRADE_Y_WITH_FUEL : UPGRADE_Y_NO_FUEL);
-        for (int slot = 0; slot < menu.getUpgradeSlotCount(); slot++) {
-            int sy = y + slot * SLOT_STEP;
-            if (mouseX >= x - 1 && mouseX < x + 17 && mouseY >= sy - 1 && mouseY < sy + 17) return true;
+        return menu.getUpgradeSlotCount() > 0 && inside(mouseX, mouseY,
+                leftPos + UPGRADE_X - 1, topPos + upgradeY() - 1, 18,
+                menu.getUpgradeSlotCount() * SLOT_STEP + 1);
+    }
+
+    private int networkFuelButtonY() {
+        return topPos + upgradeY() + menu.networkUpgradeSlot() * SLOT_STEP - 1;
+    }
+
+    private void renderNetworkFuelButton(GuiGraphics graphics, int mouseX, int mouseY) {
+        if (!menu.hasNetworkStorage() || menu.networkUpgradeSlot() < 0) return;
+        int x = leftPos + NETWORK_FUEL_BUTTON_X, y = networkFuelButtonY();
+        boolean hovered = inside(mouseX, mouseY, x, y, NETWORK_FUEL_BUTTON_W, NETWORK_FUEL_BUTTON_H);
+
+        int alpha = 0x99000000;
+        graphics.fill(x, y, x + NETWORK_FUEL_BUTTON_W, y + NETWORK_FUEL_BUTTON_H,
+                alpha | ((hovered || networkFuelOpen ? ACCENT : FRAME) & 0x00FFFFFF));
+        graphics.fill(x + 1, y + 1, x + NETWORK_FUEL_BUTTON_W - 1, y + NETWORK_FUEL_BUTTON_H - 1,
+                alpha | ((networkFuelOpen ? BUTTON_SELECTED : hovered ? BUTTON_HOVER : PANEL_HEADER) & 0x00FFFFFF));
+        int color = alpha | ((hovered || networkFuelOpen ? ACCENT : TEXT) & 0x00FFFFFF);
+        for (int row = -2; row <= 2; row++) graphics.fill(x + 2 + Math.abs(row), y + 9 + row, x + 5, y + 10 + row, color);
+    }
+
+    private int networkFuelPanelY() {
+        return Mth.clamp(networkFuelButtonY() - 34,
+                topPos + TITLE_BAR_Y + TITLE_BAR_HEIGHT + 3,
+                topPos + PLAYER_PANEL_Y - NETWORK_FUEL_PANEL_H - 4);
+    }
+
+    private boolean isOverNetworkFuelButton(double mx, double my) {
+        return menu.hasNetworkStorage() && menu.networkUpgradeSlot() >= 0 && inside(mx, my,
+                leftPos + NETWORK_FUEL_BUTTON_X, networkFuelButtonY(), NETWORK_FUEL_BUTTON_W, NETWORK_FUEL_BUTTON_H);
+    }
+
+    private boolean insideNetworkFuelPanel(double mx, double my) {
+        return inside(mx, my, leftPos + NETWORK_FUEL_PANEL_X, networkFuelPanelY(), NETWORK_FUEL_PANEL_W, NETWORK_FUEL_PANEL_H);
+    }
+
+    private boolean showNetworkFuelPanel() {
+        return networkFuelOpen && menu.hasNetworkStorage() && menu.networkUpgradeSlot() >= 0;
+    }
+
+    private int networkFuelSlotAt(double mx, double my) {
+        int x = leftPos + NETWORK_FUEL_PANEL_X + NETWORK_FUEL_SLOT_X;
+        int y = networkFuelPanelY() + NETWORK_FUEL_SLOT_Y;
+        for (int i = 0; i < 3; i++) if (inside(mx, my, x + i * NETWORK_FUEL_SLOT_STEP, y, 16, 16)) return i;
+        return -1;
+    }
+    private boolean isOverNetworkFuelSlider(double mx, double my) {
+        return inside(mx, my, leftPos + NETWORK_FUEL_PANEL_X + NETWORK_FUEL_SLIDER_X,
+                networkFuelPanelY() + NETWORK_FUEL_SLIDER_Y - 3, NETWORK_FUEL_SLIDER_W, 11);
+    }
+    private int networkFuelSliderValue(double mx) {
+        return sliderValue(mx, leftPos + NETWORK_FUEL_PANEL_X + NETWORK_FUEL_SLIDER_X, NETWORK_FUEL_SLIDER_W, 64);
+    }
+    private int displayedNetworkFuelTarget() {
+        if (networkFuelDragging) return networkFuelDragValue;
+        if (networkFuelPendingValue >= 0) {
+            if (menu.networkFuelTarget() == networkFuelPendingValue) networkFuelPendingValue = -1;
+            else return networkFuelPendingValue;
         }
-        return false;
+        return menu.networkFuelTarget();
+    }
+    private void renderNetworkFuelPanel(GuiGraphics graphics, int mx, int my) {
+        int x = leftPos + NETWORK_FUEL_PANEL_X, y = networkFuelPanelY();
+
+        graphics.fill(x + 2, y + 3, x + NETWORK_FUEL_PANEL_W + 2, y + NETWORK_FUEL_PANEL_H + 3, 0x88000000);
+        drawPanel(graphics, x, y, x + NETWORK_FUEL_PANEL_W, y + NETWORK_FUEL_PANEL_H, 2, PANEL_BG);
+        graphics.fill(x + 2, y + 1, x + NETWORK_FUEL_PANEL_W - 2, y + 2, PANEL_BG);
+        graphics.fill(x + 2, y + 2, x + NETWORK_FUEL_PANEL_W - 2, y + 13, PANEL_HEADER);
+        graphics.fill(x + 2, y + 13, x + NETWORK_FUEL_PANEL_W - 2, y + 14, ACCENT);
+        drawScaledString(graphics, "FUEL PRIORITY", x + 5, y + 5, TEXT, .66F);
+
+        int cx = x + NETWORK_FUEL_PANEL_W - 11, cy = y + 3;
+        drawCloseButton(graphics, cx, cy, 8, inside(mx, my, cx, cy, 8, 8));
+
+        for (int i = 0; i < 3; i++) {
+            int sx = x + NETWORK_FUEL_SLOT_X + i * NETWORK_FUEL_SLOT_STEP;
+            int sy = y + NETWORK_FUEL_SLOT_Y;
+            boolean hovered = inside(mx, my, sx, sy, 16, 16);
+            drawSlot(graphics, sx, sy, hovered ? ACCENT : FRAME, SLOT_INNER);
+            ItemStack stack = menu.networkFuel(i);
+            if (!stack.isEmpty()) graphics.renderItem(stack, sx, sy);
+            if (hovered) {
+                if (stack.isEmpty()) graphics.renderComponentTooltip(font, List.of(
+                        Component.literal("Priority " + (i + 1)).withStyle(ChatFormatting.GOLD),
+                        Component.literal("Hold a fuel and click to select; right-click to clear.").withStyle(ChatFormatting.GRAY)
+                ), mx, my);
+                else graphics.renderTooltip(font, stack, mx, my);
+            }
+        }
+
+        int value = displayedNetworkFuelTarget();
+        int sx = x + NETWORK_FUEL_SLIDER_X, sy = y + NETWORK_FUEL_SLIDER_Y;
+        graphics.fill(sx, sy, sx + NETWORK_FUEL_SLIDER_W, sy + 5, FRAME);
+        graphics.fill(sx + 1, sy + 1, sx + NETWORK_FUEL_SLIDER_W - 1, sy + 4, PANEL_INNER);
+        int hx = sliderMarker(sx, NETWORK_FUEL_SLIDER_W, value, 64);
+        if (hx > sx + 1) {
+            graphics.fill(sx + 1, sy + 1, hx, sy + 4, ACCENT_DIM);
+            graphics.fill(sx + 1, sy + 1, hx, sy + 2, FUEL_BAR_FILL);
+        }
+        graphics.fill(hx - 1, sy - 2, hx + 2, sy + 7, FRAME);
+        graphics.fill(hx, sy - 1, hx + 1, sy + 6, isOverNetworkFuelSlider(mx, my) || networkFuelDragging ? ACCENT : ENERGY_LIMIT_MARKER);
+        drawCenteredScaledString(graphics, Integer.toString(value), x + NETWORK_FUEL_PANEL_W - 6, y + 42, GOLD, .68F);
+        if (isOverNetworkFuelSlider(mx, my)) graphics.renderComponentTooltip(font, List.of(
+                Component.literal("Network fuel buffer: " + value).withStyle(ChatFormatting.GOLD),
+                Component.literal("0: request one item after burning finishes.").withStyle(ChatFormatting.GRAY),
+                Component.literal("1-64: keep up to this many items in the fuel slot.").withStyle(ChatFormatting.GRAY)
+        ), mx, my);
+
+        for (int i = 0; i < 3; i++) {
+            int slotX = x + NETWORK_FUEL_SLOT_X + i * NETWORK_FUEL_SLOT_STEP;
+            int slotY = y + NETWORK_FUEL_SLOT_Y;
+            String number = Integer.toString(i + 1);
+            float numberX = slotX + 15 - font.width(number) * .70F;
+            drawScaledString(graphics, number, numberX + .6F, slotY + 10.6F, FRAME, .70F);
+            drawScaledString(graphics, number, numberX, slotY + 10, GOLD, .70F);
+        }
     }
 
     @Override
     public boolean mouseClicked(double mouseX, double mouseY, int button) {
+
+
+        if (!filterPanel.isOpen() && button == 0 && isOverEnergyLimitSlider(mouseX, mouseY)) {
+            energyLimitDragging = true;
+            energyLimitDragValue = energyLimitSliderValue(mouseX);
+            return true;
+        }
+        if (!filterPanel.isOpen() && isOverNetworkFuelButton(mouseX, mouseY)) {
+            if (button == 0) networkFuelOpen = !networkFuelOpen;
+            networkFuelDragging = false;
+            return true;
+        }
+        if (!filterPanel.isOpen() && showNetworkFuelPanel()) {
+            if (button == 0 && isOverNetworkFuelSlider(mouseX, mouseY)) {
+                networkFuelDragging = true;
+                networkFuelDragValue = networkFuelSliderValue(mouseX);
+                return true;
+            }
+            int x = leftPos + NETWORK_FUEL_PANEL_X, y = networkFuelPanelY();
+            if (inside(mouseX, mouseY, x + NETWORK_FUEL_PANEL_W - 11, y + 3, 8, 8)) {
+                networkFuelOpen = false;
+                return true;
+            }
+            int slot = networkFuelSlotAt(mouseX, mouseY);
+            if (slot >= 0) {
+                ItemStack stack = button == 1 ? ItemStack.EMPTY : menu.getCarried();
+                if (!stack.isEmpty() && !ExcavatorBlockEntity.isFuel(stack)) return true;
+                sendMenuButton(ExcavatorMenu.encodeNetworkFuelButton(slot, stack));
+                return true;
+            }
+            if (insideNetworkFuelPanel(mouseX, mouseY)) return true;
+            Slot playerSlot = hasShiftDown() ? filterInventorySlotAt(mouseX, mouseY) : null;
+            if (playerSlot != null) {
+                ItemStack stack = playerSlot.getItem();
+                if (!stack.isEmpty() && ExcavatorBlockEntity.isFuel(stack)) {
+                    for (int i = 0; i < 3; i++) if (menu.networkFuel(i).isEmpty()) {
+                        sendMenuButton(ExcavatorMenu.encodeNetworkFuelButton(i, stack));
+                        return true;
+                    }
+                }
+            }
+        }
         if (filterPanel.isOpen()) {
-            if (filterPanel.mouseClicked(mouseX, mouseY, button)) return true;
+            if (filterPanel.mouseClicked(mouseX, mouseY, button, hasShiftDown())) return true;
             return super.mouseClicked(mouseX, mouseY, button);
         }
 
@@ -785,23 +910,41 @@ public class ExcavatorScreen extends AbstractContainerScreen<ExcavatorMenu> {
 
     @Override
     public boolean mouseDragged(double mouseX, double mouseY, int button, double dragX, double dragY) {
-        if (filterPanel.isOpen() && !isFilterInventoryPosition(mouseX, mouseY)) return true;
+
+        if (energyLimitDragging) { energyLimitDragValue = energyLimitSliderValue(mouseX); return true; }
+        if (networkFuelDragging) { networkFuelDragValue = networkFuelSliderValue(mouseX); return true; }
+        if (filterPanel.isOpen() && filterInventorySlotAt(mouseX, mouseY) == null) return true;
         return super.mouseDragged(mouseX, mouseY, button, dragX, dragY);
     }
 
     @Override
     public boolean mouseReleased(double mouseX, double mouseY, int button) {
-        if (filterPanel.isOpen() && !isFilterInventoryPosition(mouseX, mouseY)) return true;
+
+        if (energyLimitDragging) {
+            energyLimitDragging = false;
+            energyLimitPendingValue = energyLimitDragValue;
+            sendMenuButton(ExcavatorMenu.encodeEnergyLimitButton(energyLimitPendingValue));
+            return true;
+        }
+        if (networkFuelDragging) {
+            networkFuelDragging = false;
+            networkFuelPendingValue = networkFuelDragValue;
+            sendMenuButton(ExcavatorMenu.encodeNetworkFuelTargetButton(networkFuelPendingValue));
+            return true;
+        }
+        if (filterPanel.isOpen() && filterInventorySlotAt(mouseX, mouseY) == null) return true;
         return super.mouseReleased(mouseX, mouseY, button);
     }
 
     @Override
     public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
+
         if (filterPanel.isOpen()) {
             if (keyCode == 256 || minecraft.options.keyInventory.matches(keyCode, scanCode)) onClose();
             return true;
         }
 
+        if (networkFuelOpen && keyCode == 256) { networkFuelOpen = false; networkFuelDragging = false; return true; }
         boolean handled = super.keyPressed(keyCode, scanCode, modifiers);
         if (keyCode == 257 || keyCode == 335 || keyCode == 258) {
             commitFocusedField();
@@ -822,18 +965,17 @@ public class ExcavatorScreen extends AbstractContainerScreen<ExcavatorMenu> {
             super.render(graphics, mouseX, mouseY, partialTick);
             renderLockedUpgradeIndicators(graphics);
             renderUnsavedSelectionIcons(graphics);
+            renderNetworkFuelButton(graphics, mouseX, mouseY);
 
-            graphics.pose().pushPose();
-            graphics.pose().translate(0, 0, 1000);
-            if (!isOverLockedUpgradeLock(mouseX, mouseY)) renderTooltip(graphics, mouseX, mouseY);
-            renderEmptySlotTooltip(graphics, mouseX, mouseY);
+            if (!isOverLockedUpgradeLock(mouseX, mouseY) && !isOverNetworkFuelButton(mouseX, mouseY)) renderTooltip(graphics, mouseX, mouseY);
+            if (!isOverNetworkFuelButton(mouseX, mouseY)) renderEmptySlotTooltip(graphics, mouseX, mouseY);
             renderEnergyTooltip(graphics, mouseX, mouseY);
             renderRunningLimitTooltip(graphics, mouseX, mouseY);
             renderExcavationLimitTooltip(graphics, mouseX, mouseY);
             renderSolarTooltip(graphics, mouseX, mouseY);
+            renderMiningPatternTooltip(graphics, mouseX, mouseY);
             renderUnsavedSelectionTooltip(graphics, mouseX, mouseY);
             renderConfigurationLockTooltip(graphics, mouseX, mouseY);
-            graphics.pose().popPose();
         } else {
             super.render(graphics, -10000, -10000, partialTick);
             graphics.fill(0, 0, width, height, 0x44000000);
@@ -841,22 +983,23 @@ public class ExcavatorScreen extends AbstractContainerScreen<ExcavatorMenu> {
         }
 
         ItemStack carried = menu.getCarried();
-        if (filterPanel.isOpen() && !carried.isEmpty()) {
-            graphics.pose().pushPose();
-            graphics.pose().translate(0, 0, 900);
+        boolean fuelPanelVisible = !filterPanel.isOpen() && showNetworkFuelPanel();
+        if (fuelPanelVisible) renderNetworkFuelPanel(graphics, mouseX, mouseY);
+        if (!carried.isEmpty() && (filterPanel.isOpen() || fuelPanelVisible)) {
+
             graphics.renderItem(carried, mouseX - 8, mouseY - 8);
             graphics.renderItemDecorations(font, carried, mouseX - 8, mouseY - 8);
-            graphics.pose().popPose();
         }
+        if (!filterPanel.isOpen() && isOverNetworkFuelButton(mouseX, mouseY)) graphics.renderComponentTooltip(font, List.of(
+                Component.literal("Fuel priority").withStyle(ChatFormatting.GOLD),
+                Component.literal("Click to set fuel priority and buffer size.").withStyle(ChatFormatting.GRAY)
+        ), mouseX, mouseY);
 
         if (!filterPanel.isOpen()) {
             Component conflict = carried.isEmpty() ? null : menu.getUpgradeConflictMessage(carried);
             if (conflict != null && isOverUpgradeSlot(mouseX, mouseY)
                     && !isOverLockedUpgradeLock(mouseX, mouseY)) {
-                graphics.pose().pushPose();
-                graphics.pose().translate(0, 0, 1200);
                 graphics.renderTooltip(font, conflict.copy().withStyle(ChatFormatting.RED), mouseX, mouseY);
-                graphics.pose().popPose();
             }
         }
     }

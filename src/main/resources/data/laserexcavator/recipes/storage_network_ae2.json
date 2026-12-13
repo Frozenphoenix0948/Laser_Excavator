@@ -1,0 +1,33 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "ICI",
+    "PFP",
+    "ICI"
+  ],
+  "key": {
+    "I": {
+      "item": "minecraft:iron_ingot"
+    },
+    "C": {
+      "item": "ae2:fluix_crystal"
+    },
+    "P": {
+      "item": "ae2:logic_processor"
+    },
+    "F": {
+      "item": "laserexcavator:filter_upgrade_tier_1"
+    }
+  },
+  "result": {
+    "count": 1,
+    "item": "laserexcavator:storage_network_upgrade"
+  },
+  "conditions": [
+    {
+      "type": "forge:mod_loaded",
+      "modid": "ae2"
+    }
+  ]
+}

@@ -3,10 +3,6 @@ package de.balto.laserexcavator.screen;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphics;
 
-/**
- * This class contains mostly constants and basic functions used by other screen elements.
- */
-
 final class ExcavatorUiStyle {
     static final int FRAME = 0xFF111820;
     static final int SCREEN_BG = 0xF01B2430;
@@ -42,9 +38,35 @@ final class ExcavatorUiStyle {
 
     private ExcavatorUiStyle() {}
 
+    static void drawPanel(GuiGraphics graphics, int left, int top, int right, int bottom, int inset, int color) {
+        graphics.fill(left, top, right, bottom, FRAME);
+        graphics.fill(left + inset, top + inset, right - inset, bottom - inset, color);
+    }
+
     static void drawSlot(GuiGraphics graphics, int x, int y) {
-        graphics.fill(x - 1, y - 1, x + 17, y + 17, FRAME);
-        graphics.fill(x, y, x + 16, y + 16, SLOT_INNER);
+        drawSlot(graphics, x, y, FRAME, SLOT_INNER);
+    }
+
+    static void drawSlot(GuiGraphics graphics, int x, int y, int border, int inner) {
+        graphics.fill(x - 1, y - 1, x + 17, y + 17, border);
+        graphics.fill(x, y, x + 16, y + 16, inner);
+    }
+
+    static void drawSlotGrid(GuiGraphics graphics, int x, int y, int columns, int rows, int step) {
+        for (int row = 0; row < rows; row++)
+            for (int col = 0; col < columns; col++)
+                drawSlot(graphics, x + col * step, y + row * step);
+    }
+
+    static void drawMeter(GuiGraphics graphics, int x, int y, int width, int height,
+                          float fraction, int background, int foreground, int highlight) {
+        graphics.fill(x, y, x + width, y + height, FRAME);
+        graphics.fill(x + 1, y + 1, x + width - 1, y + height - 1, background);
+        int filled = Math.max(0, Math.min(width - 2, Math.round((width - 2) * fraction)));
+        if (filled > 0) {
+            graphics.fill(x + 1, y + 1, x + 1 + filled, y + height - 1, foreground);
+            if (highlight != 0 && height >= 4) graphics.fill(x + 1, y + 1, x + 1 + filled, y + 2, highlight);
+        }
     }
 
     static void drawButton(GuiGraphics graphics, int x, int y, int w, int h,
@@ -67,6 +89,19 @@ final class ExcavatorUiStyle {
             graphics.fill(x + 1, y + 2, x + 2, bodyBottom - 2, BUTTON_TOP);
             graphics.fill(x + 2, bodyBottom - 2, x + w - 1, bodyBottom - 1, BUTTON_BOTTOM);
             graphics.fill(x + w - 2, y + 2, x + w - 1, bodyBottom - 1, BUTTON_BOTTOM);
+        }
+    }
+
+    static boolean inside(double mouseX, double mouseY, int x, int y, int w, int h) {
+        return mouseX >= x && mouseX < x + w && mouseY >= y && mouseY < y + h;
+    }
+
+    static void drawCloseButton(GuiGraphics graphics, int x, int y, int size, boolean hovered) {
+        drawButton(graphics, x, y, size, size, true, hovered, false, false);
+        int inset = (size - 4) / 2, end = size - inset - 1, color = hovered ? ACCENT : TEXT;
+        for (int i = 0; i <= end - inset; i++) {
+            graphics.fill(x + inset + i, y + inset + i, x + inset + i + 1, y + inset + i + 1, color);
+            graphics.fill(x + end - i, y + inset + i, x + end - i + 1, y + inset + i + 1, color);
         }
     }
 

@@ -8,15 +8,12 @@ import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.level.block.Block;
 
 import java.util.List;
 
 import static de.balto.laserexcavator.screen.ExcavatorUiStyle.*;
-
-/**
- * This class contains the panel for the filter mene.
- */
 
 final class ExcavatorFilterPanel {
     private static final int W = 195, HEADER_H = 20;
@@ -48,22 +45,19 @@ final class ExcavatorFilterPanel {
     private int y() { return screen.guiTop() + 40; }
     private int bottom() { return screen.guiTop() + ExcavatorScreen.PLAYER_PANEL_BOTTOM; }
     private int inventoryX() { return screen.guiLeft() + ExcavatorScreen.PLAYER_GRID_X; }
-    private int inventoryY() { return screen.guiTop() + ExcavatorScreen.PLAYER_GRID_Y; }
-    private int hotbarY() { return screen.guiTop() + ExcavatorScreen.PLAYER_HOTBAR_Y; }
 
     void render(GuiGraphics graphics, Font font, int mouseX, int mouseY, float partialTick) {
         int x = x(), y = y(), bottom = bottom(), capacity = menu().getFilterCapacity();
-        graphics.pose().pushPose();
-        graphics.pose().translate(0, 0, 600);
+        int hoveredSlot = filterSlotAt(mouseX, mouseY);
 
         graphics.fill(x + 4, y + 4, x + W + 4, bottom + 4, SHADOW);
-        graphics.fill(x, y, x + W, bottom, FRAME);
-        graphics.fill(x + 2, y + 2, x + W - 2, bottom - 2, PANEL_BG);
+        ExcavatorUiStyle.drawPanel(graphics, x, y, x + W, bottom, 2, PANEL_BG);
         graphics.fill(x + 2, y + 2, x + W - 2, y + HEADER_H, PANEL_HEADER);
         graphics.fill(x + 2, y + HEADER_H, x + W - 2, y + HEADER_H + 1, ACCENT);
 
         graphics.drawString(font, "Block Filter", x + 8, y + 7, TEXT, false);
-        drawClose(graphics, x + W - 15, y + 4, mouseX, mouseY);
+        int cx = x + W - 15, cy = y + 4;
+        drawCloseButton(graphics, cx, cy, 11, inside(mouseX, mouseY, cx, cy, 11, 11));
         ExcavatorUiStyle.drawScaledString(graphics, font, capacity + "/" + ExcavatorBlockEntity.MAX_FILTER_SLOTS, x + W - 39, y + 8, MUTED, .68F);
 
         ExcavatorUiStyle.drawCenteredScaledString(graphics, font, "FILTER SLOTS", x + GRID_X + 34.5F, y + 27, TEXT, .62F);
@@ -72,8 +66,10 @@ final class ExcavatorFilterPanel {
 
         for (int slot = 0; slot < ExcavatorBlockEntity.MAX_FILTER_SLOTS; slot++) {
             int sx = x + GRID_X + slot % 4 * GRID_STEP, sy = y + GRID_Y + slot / 4 * GRID_STEP;
-            boolean active = slot < capacity, hovered = active && inside(mouseX, mouseY, sx, sy, 16, 16);
-            drawFilterSlot(graphics, sx, sy, active, hovered);
+            boolean active = slot < capacity, hovered = slot == hoveredSlot;
+            ExcavatorUiStyle.drawSlot(graphics, sx, sy, hovered ? ACCENT : FRAME,
+                    active ? hovered ? FILTER_HOVER : SLOT_INNER : FILTER_DISABLED);
+            if (!active) graphics.fill(sx + 3, sy + 7, sx + 13, sy + 9, FRAME);
             if (!active) continue;
             Block block = menu().getFilterBlock(slot);
             if (block != null) {
@@ -87,7 +83,8 @@ final class ExcavatorFilterPanel {
                 inside(mouseX, mouseY, x + ACTION_X, y + COPY_Y, ACTION_W, ACTION_H));
         drawButton(graphics, font, x + ACTION_X, y + PASTE_Y, ACTION_W, ACTION_H, "Paste", editable && copiedCapacity > 0,
                 inside(mouseX, mouseY, x + ACTION_X, y + PASTE_Y, ACTION_W, ACTION_H));
-        drawModeButton(graphics, font, x + ACTION_X, y + MODE_Y, ACTION_W, ACTION_H, editable,
+        drawButton(graphics, font, x + ACTION_X, y + MODE_Y, ACTION_W, ACTION_H,
+                menu().isFilterWhitelist() ? "Whitelist" : "Blacklist", editable,
                 inside(mouseX, mouseY, x + ACTION_X, y + MODE_Y, ACTION_W, ACTION_H));
 
         String status = editable ? menu().isFilterWhitelist() ? "Only listed blocks are mined" : "Listed blocks are skipped" : "Locked while running";
@@ -99,31 +96,12 @@ final class ExcavatorFilterPanel {
 
         graphics.fill(x + 2, invTop, x + W - 2, invTop + 1, DIVIDER);
         ExcavatorUiStyle.drawScaledString(graphics, font, "INVENTORY", inventoryX(), invTop + 5, TEXT, LABEL_SCALE);
-        drawInventoryBackground(graphics);
+        ExcavatorUiStyle.drawSlotGrid(graphics, inventoryX(), screen.guiTop() + ExcavatorScreen.PLAYER_GRID_Y, 9, 3, ExcavatorScreen.SLOT_STEP);
+        ExcavatorUiStyle.drawSlotGrid(graphics, inventoryX(), screen.guiTop() + ExcavatorScreen.PLAYER_HOTBAR_Y, 9, 1, ExcavatorScreen.SLOT_STEP);
         screen.renderFilterInventory(graphics, mouseX, mouseY, partialTick);
 
         renderTooltip(graphics, font, mouseX, mouseY);
         screen.renderFilterInventoryTooltip(graphics, mouseX, mouseY);
-        graphics.pose().popPose();
-    }
-
-    private void drawInventoryBackground(GuiGraphics graphics) {
-        int x = inventoryX(), y = inventoryY();
-        for (int row = 0; row < 3; row++) for (int col = 0; col < 9; col++)
-            ExcavatorUiStyle.drawSlot(graphics, x + col * ExcavatorScreen.SLOT_STEP, y + row * ExcavatorScreen.SLOT_STEP);
-        for (int col = 0; col < 9; col++)
-            ExcavatorUiStyle.drawSlot(graphics, x + col * ExcavatorScreen.SLOT_STEP, hotbarY());
-    }
-
-    private static void drawFilterSlot(GuiGraphics graphics, int x, int y, boolean active, boolean hovered) {
-        graphics.fill(x - 1, y - 1, x + 17, y + 17, hovered ? ACCENT : FRAME);
-        graphics.fill(x, y, x + 16, y + 16, active ? hovered ? FILTER_HOVER : SLOT_INNER : FILTER_DISABLED);
-        if (!active) graphics.fill(x + 3, y + 7, x + 13, y + 9, FRAME);
-    }
-
-    private void drawModeButton(GuiGraphics graphics, Font font, int x, int y, int w, int h, boolean active, boolean hovered) {
-        boolean whitelist = menu().isFilterWhitelist();
-        drawButton(graphics, font, x, y, w, h, whitelist ? "Whitelist" : "Blacklist", active, hovered);
     }
 
     private static void drawButton(GuiGraphics graphics, Font font, int x, int y, int w, int h, String text, boolean active, boolean hovered) {
@@ -131,35 +109,30 @@ final class ExcavatorFilterPanel {
         graphics.drawCenteredString(font, text, x + w / 2, y + 4, active ? hovered ? ACCENT : TEXT : BUTTON_DISABLED_TEXT);
     }
 
-    private static void drawClose(GuiGraphics graphics, int x, int y, int mouseX, int mouseY) {
-        boolean hovered = inside(mouseX, mouseY, x, y, 11, 11);
-        ExcavatorUiStyle.drawButton(graphics, x, y, 11, 11, true, hovered, false, false);
-        int color = hovered ? ACCENT : TEXT;
-        for (int i = 0; i < 5; i++) {
-            graphics.fill(x + 3 + i, y + 3 + i, x + 4 + i, y + 4 + i, color);
-            graphics.fill(x + 7 - i, y + 3 + i, x + 8 - i, y + 4 + i, color);
-        }
-    }
-
     private void renderTooltip(GuiGraphics graphics, Font font, int mouseX, int mouseY) {
-        int x = x(), y = y(), capacity = menu().getFilterCapacity();
-        for (int slot = 0; slot < capacity; slot++) {
-            int sx = x + GRID_X + slot % 4 * GRID_STEP, sy = y + GRID_Y + slot / 4 * GRID_STEP;
-            if (!inside(mouseX, mouseY, sx, sy, 16, 16)) continue;
-            Block block = menu().getFilterBlock(slot);
-            if (block == null) graphics.renderComponentTooltip(font, List.of(
-                    Component.literal("Filter slot").withStyle(ChatFormatting.GOLD),
-                    Component.literal("Hold a block and click, or Shift-click it in your inventory.").withStyle(ChatFormatting.GRAY)
-            ), mouseX, mouseY);
-            else {
-                ItemStack stack = block.asItem().getDefaultInstance();
-                if (!stack.isEmpty()) graphics.renderTooltip(font, stack, mouseX, mouseY);
-            }
-            return;
+        int slot = filterSlotAt(mouseX, mouseY);
+        if (slot < 0) return;
+        Block block = menu().getFilterBlock(slot);
+        if (block == null) graphics.renderComponentTooltip(font, List.of(
+                Component.literal("Filter slot").withStyle(ChatFormatting.GOLD),
+                Component.literal("Hold a block and click, or Shift-click it in your inventory.").withStyle(ChatFormatting.GRAY)
+        ), mouseX, mouseY);
+        else {
+            ItemStack stack = block.asItem().getDefaultInstance();
+            if (!stack.isEmpty()) graphics.renderTooltip(font, stack, mouseX, mouseY);
         }
     }
 
-    boolean mouseClicked(double mouseX, double mouseY, int button) {
+    private int filterSlotAt(double mouseX, double mouseY) {
+        double dx = mouseX - x() - GRID_X, dy = mouseY - y() - GRID_Y;
+        if (dx < 0 || dy < 0) return -1;
+        int col = (int) (dx / GRID_STEP), row = (int) (dy / GRID_STEP);
+        int slot = row * 4 + col;
+        return col < 4 && slot < menu().getFilterCapacity()
+                && dx - col * GRID_STEP < 16 && dy - row * GRID_STEP < 16 ? slot : -1;
+    }
+
+    boolean mouseClicked(double mouseX, double mouseY, int button, boolean shiftDown) {
         int x = x(), y = y();
         if (!inside(mouseX, mouseY, x, y, W, bottom() - y)) {
             if (button == 0 || button == 1) close();
@@ -171,9 +144,10 @@ final class ExcavatorFilterPanel {
             return true;
         }
 
-        if (screen.isFilterInventoryPosition(mouseX, mouseY)) {
-            if (button == 0 && Screen.hasShiftDown()) {
-                addInventoryBlock(screen.filterInventoryStackAt(mouseX, mouseY));
+        Slot inventorySlot = screen.filterInventorySlotAt(mouseX, mouseY);
+        if (inventorySlot != null) {
+            if (button == 0 && shiftDown) {
+                addInventoryBlock(inventorySlot.getItem());
                 return true;
             }
             return false;
@@ -193,14 +167,8 @@ final class ExcavatorFilterPanel {
             return true;
         }
 
-        int capacity = menu().getFilterCapacity();
-        for (int slot = 0; slot < capacity; slot++) {
-            int sx = x + GRID_X + slot % 4 * GRID_STEP, sy = y + GRID_Y + slot / 4 * GRID_STEP;
-            if (inside(mouseX, mouseY, sx, sy, 16, 16)) {
-                screen.pressMenuButton(ExcavatorMenu.BUTTON_FILTER_SLOT_BASE + slot);
-                return true;
-            }
-        }
+        int slot = filterSlotAt(mouseX, mouseY);
+        if (slot >= 0) screen.pressMenuButton(ExcavatorMenu.BUTTON_FILTER_SLOT_BASE + slot);
         return true;
     }
 
@@ -240,7 +208,4 @@ final class ExcavatorFilterPanel {
         }
     }
 
-    private static boolean inside(double mouseX, double mouseY, int x, int y, int w, int h) {
-        return mouseX >= x && mouseX < x + w && mouseY >= y && mouseY < y + h;
-    }
 }

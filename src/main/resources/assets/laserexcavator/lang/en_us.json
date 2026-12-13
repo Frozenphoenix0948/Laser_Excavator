@@ -28,5 +28,6 @@
   "item.laserexcavator.nether_cooling_upgrade": "Nether Cooling Upgrade",
   "item.laserexcavator.solar_upgrade_tier_1": "Solar Upgrade I",
   "item.laserexcavator.solar_upgrade_tier_2": "Solar Upgrade II",
-  "item.laserexcavator.solar_upgrade_tier_3": "Solar Upgrade III"
+  "item.laserexcavator.solar_upgrade_tier_3": "Solar Upgrade III",
+  "item.laserexcavator.storage_network_upgrade": "Storage Network Upgrade"
 }
