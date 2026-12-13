@@ -10,5 +10,6 @@ public enum ExcavatorUpgradeType {
     FLUID_IGNORE,
     ENERGY_EFFICIENCY,
     NETHER_COOLING,
-    SOLAR
+    SOLAR,
+    STORAGE_NETWORK
 }

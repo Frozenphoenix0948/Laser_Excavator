@@ -51,6 +51,12 @@ tasks.withType(JavaCompile).configureEach {
 
 dependencies {
     annotationProcessor 'org.spongepowered:mixin:0.8.5:processor'
+    compileOnly "org.jetbrains:annotations:24.1.0"
+    modCompileOnly "curse.maven:applied-energistics-2-223794:8991271"
+    //modRuntimeOnly "curse.maven:applied-energistics-2-223794:8991271"
+
+    modCompileOnly "curse.maven:refined-storage-243076:4844585"
+    //modRuntimeOnly "curse.maven:refined-storage-243076:4844585"
 }
 
 mixin {

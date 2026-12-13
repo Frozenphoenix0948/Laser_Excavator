@@ -1,6 +1,7 @@
 package de.balto.laserexcavator.block.excavator;
 
 import de.balto.laserexcavator.compat.DynamicTreesCompat;
+import de.balto.laserexcavator.integration.storage.NetworkStorage;
 import de.balto.laserexcavator.config.LaserExcavatorConfig;
 import de.balto.laserexcavator.debug.ExcavatorProfiler;
 import de.balto.laserexcavator.item.upgrade.ExcavatorUpgradeItem;
@@ -155,14 +156,14 @@ public final class ExcavatorUpgradeManager {
         if (type == null) return false;
         return switch (type) {
             case SPEED, AUTO_SMELTING, LUCK, SILK_TOUCH, ENERGY_EFFICIENCY, NETHER_COOLING, SOLAR -> true;
-            case AREA, FILTER, FLUID_IGNORE -> false;
+            case AREA, FILTER, FLUID_IGNORE, STORAGE_NETWORK -> false;
         };
     }
 
     public boolean canInstall(int slot, ItemStack stack) {
         ExcavatorUpgradeType type = upgradeType(stack);
         int activeSlots = activeSlotCount();
-        if (type == null || slot < 0 || slot >= activeSlots) return false;
+        if (type == null || slot < 0 || slot >= activeSlots || type == ExcavatorUpgradeType.STORAGE_NETWORK && !NetworkStorage.available()) return false;
 
         for (int other = 0; other < activeSlots; other++) {
             if (other == slot) continue;
@@ -217,6 +218,13 @@ public final class ExcavatorUpgradeManager {
 
     public int solarTier() {
         return tier(ExcavatorUpgradeType.SOLAR);
+    }
+
+    public boolean hasStorageNetwork() { return tier(ExcavatorUpgradeType.STORAGE_NETWORK) > 0 && NetworkStorage.available(); }
+
+    public boolean hasConfiguredFilter() {
+        ensureActiveSlotCountCurrent();
+        return cachedFilterCapacity > 0 && !filteredBlockLookup.isEmpty();
     }
 
     public int filterCapacity() {

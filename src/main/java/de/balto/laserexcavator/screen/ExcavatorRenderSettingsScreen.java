@@ -2,6 +2,7 @@ package de.balto.laserexcavator.screen;
 
 import de.balto.laserexcavator.config.LaserExcavatorClientConfig;
 import de.balto.laserexcavator.config.LaserExcavatorClientConfig.RenderPreset;
+import de.balto.laserexcavator.config.LaserExcavatorClientConfig.RenderBackend;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
@@ -32,7 +33,20 @@ public final class ExcavatorRenderSettingsScreen extends Screen {
         }
         int by = top + 132;
         addRenderableWidget(ExcavatorStyledButton.text(left + 12, by, 92, 20, Component.literal("Advanced..."), b -> minecraft.setScreen(new ExcavatorRenderAdvancedScreen(this))));
+        int backendLeft = left + 108, backendButtonW = (panelW - 192) / 2;
+        addRenderableWidget(ExcavatorStyledButton.text(backendLeft, by, backendButtonW, 20,
+                Component.literal("Legacy"), b -> selectBackend(RenderBackend.LEGACY),
+                () -> LaserExcavatorClientConfig.activeRenderBackend() == RenderBackend.LEGACY));
+        var gpuButton = addRenderableWidget(ExcavatorStyledButton.text(backendLeft + backendButtonW + 4, by, backendButtonW, 20,
+                Component.literal("GPU"), b -> selectBackend(RenderBackend.GPU),
+                () -> LaserExcavatorClientConfig.activeRenderBackend() == RenderBackend.GPU));
+        gpuButton.active = LaserExcavatorClientConfig.isRenderBackendAvailable(RenderBackend.GPU);
         addRenderableWidget(ExcavatorStyledButton.text(left + panelW - 76, by, 64, 20, Component.literal("Done"), b -> onClose()));
+    }
+
+    private void selectBackend(RenderBackend backend) {
+        LaserExcavatorClientConfig.setRenderBackend(backend);
+        LaserExcavatorClientConfig.saveRendering();
     }
 
     private void select(RenderPreset preset) {
@@ -57,6 +71,8 @@ public final class ExcavatorRenderSettingsScreen extends Screen {
         RenderPreset preset = LaserExcavatorClientConfig.renderPreset();
         graphics.drawCenteredString(font, preset == RenderPreset.CUSTOM ? "Custom" : preset.label(), width / 2, top + 87, preset == RenderPreset.CUSTOM ? GOLD : ACCENT);
         graphics.drawCenteredString(font, description(preset), width / 2, top + 102, MUTED);
+        if (LaserExcavatorClientConfig.isGpuBackend())
+            graphics.drawCenteredString(font, "GPU force fields, lasers and transports", width / 2, top + 113, MUTED);
         super.render(graphics, mouseX, mouseY, partialTick);
     }
 

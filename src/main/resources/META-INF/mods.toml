@@ -15,3 +15,17 @@ mandatory=true
 versionRange="[1.20.1,1.20.2)"
 ordering="NONE"
 side="BOTH"
+
+[[dependencies.laserexcavator]]
+modId="ae2"
+mandatory=false
+versionRange="[15,16)"
+ordering="AFTER"
+side="BOTH"
+
+[[dependencies.laserexcavator]]
+modId="refinedstorage"
+mandatory=false
+versionRange="[1.12,1.13)"
+ordering="AFTER"
+side="BOTH"

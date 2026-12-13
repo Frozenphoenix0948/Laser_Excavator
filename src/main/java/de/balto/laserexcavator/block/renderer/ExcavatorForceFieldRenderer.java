@@ -93,6 +93,7 @@ public class ExcavatorForceFieldRenderer implements BlockEntityRenderer<Excavato
     public static void clearCachedTransportStates() {
         ExcavatorForceFieldRenderer renderer = activeRenderer.get();
         if (renderer != null) renderer.transportRenderer.clearAllCachedStates();
+        ExcavatorGpuBackend.clear();
     }
 
     @Override
@@ -147,6 +148,21 @@ public class ExcavatorForceFieldRenderer implements BlockEntityRenderer<Excavato
                 || blockEntity.hasPendingDeliveries()
                 || visuals.hasAny();
 
+        if (LaserExcavatorClientConfig.isGpuBackend()) {
+            try {
+                var field = previewMenu == null ? blockEntity.getClientForceFieldStore()
+                        : de.balto.laserexcavator.client.renderer.ExcavatorForceFieldStore.preview(displayArea, state, origin, blockEntity.getForceFieldY(), energizedField);
+                ExcavatorGpuForceFieldRenderer.track(blockEntity, field, clientLevel, partialTick);
+                if (LaserExcavatorClientConfig.LASERS_ENABLED.get())
+                    ExcavatorGpuLaserRenderer.track(blockEntity, field, visuals, clientLevel, partialTick);
+                if (LaserExcavatorClientConfig.TRANSPORTS_ENABLED.get())
+                    ExcavatorGpuTransportRenderer.track(blockEntity, visuals, clientLevel, partialTick);
+                return;
+            } catch (RuntimeException e) {
+                ExcavatorGpuBackend.disable(e);
+            }
+        }
+
         long fieldProfile = ExcavatorProfiler.begin(profiling, ExcavatorProfiler.Section.FORCE_FIELD_RENDER);
         renderForceField(
                 blockEntity,
@@ -161,7 +177,7 @@ public class ExcavatorForceFieldRenderer implements BlockEntityRenderer<Excavato
         );
         ExcavatorProfiler.end(ExcavatorProfiler.Section.FORCE_FIELD_RENDER, fieldProfile);
 
-        if (!visuals.lasers().isEmpty()) {
+        if (LaserExcavatorClientConfig.LASERS_ENABLED.get() && !visuals.lasers().isEmpty()) {
             long laserProfile = ExcavatorProfiler.begin(profiling, ExcavatorProfiler.Section.LASER_RENDER);
 
             // Shared laser state is calculated once per block-entity render pass instead of once
@@ -777,6 +793,8 @@ public class ExcavatorForceFieldRenderer implements BlockEntityRenderer<Excavato
     }
 
     public AABB getRenderBoundingBox(ExcavatorBlockEntity blockEntity) {
+        if (findOpenExcavatorMenu(blockEntity) == null && blockEntity.getLevel() instanceof ClientLevel)
+            return blockEntity.getClientForceFieldStore().bounds().inflate(WHOLE_EFFECT_HULL_PADDING);
         BlockPos pos = blockEntity.getBlockPos();
         ExcavatorArea area = resolveRenderArea(blockEntity, findOpenExcavatorMenu(blockEntity));
 

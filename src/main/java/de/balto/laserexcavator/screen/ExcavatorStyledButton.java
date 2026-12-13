@@ -9,14 +9,11 @@ import java.util.function.BooleanSupplier;
 
 import static de.balto.laserexcavator.screen.ExcavatorUiStyle.*;
 
-/**
- * This class contains this mods button design and functionality.
- */
-
 final class ExcavatorStyledButton extends Button {
     private final BooleanSupplier selected;
     private final BooleanSupplier locked;
     private final Icon icon;
+    private final BooleanSupplier layered;
 
     static ExcavatorStyledButton text(int x, int y, int w, int h, Component text, OnPress press) {
         return new ExcavatorStyledButton(x, y, w, h, text, press, () -> false, () -> false, Icon.NONE);
@@ -34,11 +31,21 @@ final class ExcavatorStyledButton extends Button {
         return new ExcavatorStyledButton(x, y, w, h, narration, press, selected, locked, Icon.FILTER);
     }
 
+    static ExcavatorStyledButton pattern(int x, int y, int w, int h, OnPress press, BooleanSupplier layered) {
+        return new ExcavatorStyledButton(x, y, w, h, Component.literal("Mining pattern"), press,
+                () -> false, () -> false, Icon.PATTERN, layered);
+    }
+
     private ExcavatorStyledButton(int x, int y, int w, int h, Component text, OnPress press, BooleanSupplier selected, BooleanSupplier locked, Icon icon) {
-        super(Button.builder(text, press).bounds(x, y, w, h));
+        this(x, y, w, h, text, press, selected, locked, icon, () -> false);
+    }
+
+    private ExcavatorStyledButton(int x, int y, int w, int h, Component text, OnPress press, BooleanSupplier selected, BooleanSupplier locked, Icon icon, BooleanSupplier layered) {
+        super(x, y, w, h, text, press, DEFAULT_NARRATION);
         this.selected = selected;
         this.locked = locked;
         this.icon = icon;
+        this.layered = layered;
     }
 
     @Override
@@ -53,6 +60,7 @@ final class ExcavatorStyledButton extends Button {
         if (lockedNow) ExcavatorUiStyle.drawLock(graphics, x + (getWidth() - 6) / 2, y + (getHeight() - 7) / 2, color);
         else if (icon == Icon.GEAR) drawGear(graphics, color, fill);
         else if (icon == Icon.FILTER) drawFilter(graphics, color);
+        else if (icon == Icon.PATTERN) drawPattern(graphics, color);
         else graphics.drawCenteredString(Minecraft.getInstance().font, getMessage(), x + getWidth() / 2, y + (getHeight() - 8) / 2 + dy, color);
     }
 
@@ -70,5 +78,17 @@ final class ExcavatorStyledButton extends Button {
         graphics.fill(cx, cy, cx + 1, cy + 3, color);
     }
 
-    private enum Icon { NONE, GEAR, FILTER }
+    private void drawPattern(GuiGraphics graphics, int color) {
+        int cx = getX() + getWidth() / 2, cy = getY() + getHeight() / 2;
+        if (layered.getAsBoolean()) {
+            for (int dy = -3; dy <= 3; dy += 3) graphics.fill(cx - 3, cy + dy, cx + 4, cy + dy + 1, color);
+        } else {
+            graphics.fill(cx - 3, cy - 3, cx - 1, cy - 1, color);
+            graphics.fill(cx + 1, cy - 2, cx + 3, cy, color);
+            graphics.fill(cx - 2, cy + 2, cx, cy + 4, color);
+            graphics.fill(cx + 2, cy + 2, cx + 4, cy + 4, color);
+        }
+    }
+
+    private enum Icon { NONE, GEAR, FILTER, PATTERN }
 }

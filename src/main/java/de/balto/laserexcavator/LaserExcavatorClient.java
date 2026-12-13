@@ -2,6 +2,7 @@ package de.balto.laserexcavator;
 
 import de.balto.laserexcavator.block.blockentities.ModBlockEntities;
 import de.balto.laserexcavator.block.renderer.ExcavatorForceFieldRenderer;
+import de.balto.laserexcavator.block.renderer.ExcavatorGpuBackend;
 import de.balto.laserexcavator.block.renderer.ExcavatorTransportMarkerRenderer;
 import de.balto.laserexcavator.config.LaserExcavatorClientConfig;
 import de.balto.laserexcavator.debug.ExcavatorProfiler;
@@ -31,7 +32,11 @@ public final class LaserExcavatorClient {
     public static void renderExcavatorTransportMarkers(RenderLevelStageEvent event) {
         if (event.getStage() == RenderLevelStageEvent.Stage.AFTER_BLOCK_ENTITIES) {
             ExcavatorProfiler.increment(ExcavatorProfiler.Counter.CLIENT_FRAMES);
+            de.balto.laserexcavator.dev.stress.client.ExcavatorStressClientHooks.renderBeforeTransportFlush(event);
         }
+        if (event.getStage() == RenderLevelStageEvent.Stage.AFTER_BLOCK_ENTITIES
+                || event.getStage() == RenderLevelStageEvent.Stage.AFTER_LEVEL)
+            ExcavatorGpuBackend.flush(event);
         ExcavatorTransportMarkerRenderer.flush(event);
     }
 
