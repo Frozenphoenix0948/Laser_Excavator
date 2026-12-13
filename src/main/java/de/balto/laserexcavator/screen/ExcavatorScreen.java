@@ -521,7 +521,8 @@ public class ExcavatorScreen extends AbstractContainerScreen<ExcavatorMenu> {
     }
 
     private void renderLockedUpgradeIndicators(GuiGraphics graphics) {
-
+        graphics.pose().pushPose();
+        graphics.pose().translate(0, 0, 300);
         int y = topPos + upgradeY();
         for (int slot = 0; slot < menu.getUpgradeSlotCount(); slot++) {
             if (!menu.isUpgradeSlotLocked(slot)) continue;
@@ -529,6 +530,7 @@ public class ExcavatorScreen extends AbstractContainerScreen<ExcavatorMenu> {
             graphics.fill(x, sy, x + 16, sy + 16, LOCKED_OVERLAY);
             ExcavatorUiStyle.drawLock(graphics, x + 9, sy + 8, WARNING);
         }
+        graphics.pose().popPose();
     }
 
     private boolean isOverLockedUpgradeLock(double mouseX, double mouseY) {
@@ -734,6 +736,9 @@ public class ExcavatorScreen extends AbstractContainerScreen<ExcavatorMenu> {
         int x = leftPos + NETWORK_FUEL_BUTTON_X, y = networkFuelButtonY();
         boolean hovered = inside(mouseX, mouseY, x, y, NETWORK_FUEL_BUTTON_W, NETWORK_FUEL_BUTTON_H);
 
+        graphics.pose().pushPose();
+        graphics.pose().translate(0, 0, 300);
+
         int alpha = 0x99000000;
         graphics.fill(x, y, x + NETWORK_FUEL_BUTTON_W, y + NETWORK_FUEL_BUTTON_H,
                 alpha | ((hovered || networkFuelOpen ? ACCENT : FRAME) & 0x00FFFFFF));
@@ -741,6 +746,8 @@ public class ExcavatorScreen extends AbstractContainerScreen<ExcavatorMenu> {
                 alpha | ((networkFuelOpen ? BUTTON_SELECTED : hovered ? BUTTON_HOVER : PANEL_HEADER) & 0x00FFFFFF));
         int color = alpha | ((hovered || networkFuelOpen ? ACCENT : TEXT) & 0x00FFFFFF);
         for (int row = -2; row <= 2; row++) graphics.fill(x + 2 + Math.abs(row), y + 9 + row, x + 5, y + 10 + row, color);
+
+        graphics.pose().popPose();
     }
 
     private int networkFuelPanelY() {
