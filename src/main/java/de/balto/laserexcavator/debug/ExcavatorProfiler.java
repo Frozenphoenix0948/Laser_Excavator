@@ -10,12 +10,8 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 
 /**
- * Profiler for the excavator.
- *
- * The profiler is disabled by default.
- * Timings intentionally overlap. EXCAVATION_TICK, for example, contains
- * target selection, loot, storage checks and block removal. Never sum the
- * top-level sections.
+ * Profiler is disabled by default. Timings overlap (e.g. excavation includes selection and removal); never
+ * sum top-level sections.
  */
 public final class ExcavatorProfiler {
     public static final String IMPLEMENTATION_VERSION = "V1.1";
@@ -55,6 +51,9 @@ public final class ExcavatorProfiler {
         CLIENT_VISUAL_INGESTION("09e Client visual ingestion", Side.CLIENT),
         CLIENT_VISUAL_TRANSPORT_PREPARATION("09f Client transport preparation", Side.CLIENT),
         BLOCK_MULTI_PACKET_SEND("09g Grouped block packet send", Side.SERVER),
+        GPU_TRANSPORT_TICK_SYNC("09h GPU transport prune/synchronize", Side.CLIENT),
+        GPU_TRANSPORT_LIGHT_PREPARATION("09i GPU lighting record preparation", Side.CLIENT),
+        CLIENT_LIGHT_PROPAGATION("09j Client LevelLightEngine.runLightUpdates", Side.CLIENT),
         FORCE_FIELD_RENDER("10 Force-field + pillars render", Side.CLIENT),
         LASER_RENDER("11 Laser rendering", Side.CLIENT),
         TRANSPORT_RENDER("12 Transport rendering", Side.CLIENT),
@@ -79,6 +78,30 @@ public final class ExcavatorProfiler {
         }
     }
 
+    /** Force-field timings are CPU wall time. GPU draw timings measure submission, not shader execution. */
+    public enum ForceFieldSubsection {
+        LEGACY_SUBMIT("10a Legacy state/cull/geometry submit"),
+        LEGACY_SETUP("10b Legacy bounds/color setup"),
+        LEGACY_OUTLINE("10c Legacy outline/inactive edges"),
+        LEGACY_LOD("10d Legacy shared frame/LOD setup"),
+        LEGACY_GRID("10e Legacy grid vertex emission"),
+        LEGACY_SWEEP("10f Legacy sweep vertex emission"),
+        LEGACY_PILLARS("10g Legacy pillar vertex emission"),
+        LEGACY_EMITTER("10h Legacy emitter vertex emission"),
+        GPU_SUBMIT("10i GPU state/cull/field track submit"),
+        GPU_TRACK("10j GPU per-field record tracking"),
+        GPU_PRUNE("10k GPU stale-record/page cleanup"),
+        GPU_TEMPLATE("10l GPU template creation/check"),
+        GPU_FRAME("10m GPU frame uniform upload"),
+        GPU_RECORD_UPLOAD("10n GPU dirty instance uploads"),
+        GPU_PASS_SETUP("10o GPU render pass/binding setup"),
+        GPU_DRAW("10p GPU draw submission CPU");
+
+        private final String label;
+        ForceFieldSubsection(String label) { this.label = label; }
+        public String label() { return label; }
+    }
+
     public enum TransportSubsection {
         INDIVIDUAL_TRANSPORTS("12a Individual transport representations"),
         BLOCK_CUBE_RENDERING("12a1 Textured cube emission (1/16 sampled)"),
@@ -92,7 +115,14 @@ public final class ExcavatorProfiler {
         REGION_KEY_SAMPLE("12j2 16^3 region key + compare (1/256 sampled)"),
         REGION_MOVE_SAMPLE("12j3 O(1) region migration (sampled movers)"),
         SPATIAL_REGION_LOD("12k Spatial-region LOD classification"),
-        HIDDEN_WHOLE_EFFECT_TEST("12l Whole-effect HIDDEN bound test");
+        HIDDEN_WHOLE_EFFECT_TEST("12l Whole-effect HIDDEN bound test"),
+        GPU_FRAME_SETUP("12m GPU frame/uniform preparation"),
+        GPU_ALL_UPLOADS("12n GPU buffer upload phase"),
+        GPU_DIRTY_RANGE_SCAN("12n1 GPU dirty range scan"),
+        GPU_PAGE_BUFFER_WRITES("12n2 GPU page buffer writes"),
+        GPU_PASS_SETUP("12o GPU render pass/atlas setup"),
+        GPU_QUAD_SUBMISSIONS("12p GPU quad draw submission"),
+        GPU_CUBE_SUBMISSIONS("12q GPU cube cull+draw submit");
 
         private final String label;
 
@@ -106,6 +136,13 @@ public final class ExcavatorProfiler {
     }
 
     public enum Counter {
+        DETERMINISTIC_LOOT_CACHE_MISSES("Deterministic loot cache misses"),
+        LOOT_EXPECTED_COMMITS("Fractional loot rules committed"),
+        LOOT_EXPECTED_SNAPSHOTS_BUILT("Fractional loot snapshots built"),
+        LOOT_EXPECTED_SNAPSHOTS_REUSED("Fractional loot snapshots reused"),
+        LOOT_TABLE_EXPECTED_USES("Fractional loot rule uses"),
+        LOOT_TABLE_FIXED_USES("Constant loot rule uses"),
+        LOOT_TABLE_INSPECTIONS("Loot table inspections"),
         GLOBAL_SERVER_TICKS("Global server ticks observed"),
         EXCAVATOR_SERVER_TICKS("Excavator server ticks observed"),
         SCAN_COLUMNS("Scan columns processed"),
@@ -145,21 +182,11 @@ public final class ExcavatorProfiler {
         DIRECT_CHUNK_REMOVAL_SUCCESSES("Direct-chunk removal successes"),
         NORMAL_LEVEL_SETBLOCK_FALLBACKS("Normal Level#setBlock removal fallbacks"),
         STORAGE_RETRIES_SKIPPED_UNLOADED("Storage retries skipped - target chunk unloaded"),
-        LOOT_TABLE_INSPECTIONS("Loot table inspections"),
         LOOT_TABLE_COMPILED_FIXED("Compiled constant loot rules"),
         LOOT_TABLE_COMPILED_EXPECTED("Compiled fractional loot rules"),
         LOOT_TABLE_INSPECTION_FALLBACKS("Uncompiled loot rules"),
-        LOOT_TABLE_FIXED_USES("Constant loot rule uses"),
-        LOOT_TABLE_EXPECTED_USES("Fractional loot rule uses"),
-        LOOT_EXPECTED_SNAPSHOTS_BUILT("Fractional loot snapshots built"),
-        LOOT_EXPECTED_SNAPSHOTS_REUSED("Fractional loot snapshots reused"),
-        LOOT_EXPECTED_COMMITS("Fractional loot rules committed"),
-        DETERMINISTIC_LOOT_CACHE_HITS("Deterministic loot cache hits"),
-        DETERMINISTIC_LOOT_CACHE_MISSES("Deterministic loot cache misses"),
-        DETERMINISTIC_LOOT_LEARNING_OBSERVATIONS("Deterministic loot learning observations"),
-        DETERMINISTIC_LOOT_CACHE_PROMOTIONS("Deterministic loot cache promotions"),
-        DETERMINISTIC_LOOT_CACHE_REJECTIONS("Deterministic loot cache rejections"),
-        NORMAL_LOOT_TABLE_CALLS("Normal loot-table calls"),
+        DETERMINISTIC_LOOT_CACHE_HITS("Loot cache hits"),
+        NORMAL_LOOT_TABLE_CALLS("Vanilla loot-table calls"),
         SINGLE_STACK_RESERVATION_CHECKS("Single-stack capacity checks"),
         DELIVERY_BATCHES_PROCESSED("Delivery batches processed"),
         DELIVERY_STACKS_INSERTED("Delivery stacks inserted"),
@@ -190,6 +217,19 @@ public final class ExcavatorProfiler {
         BLOCK_UPDATE_NO_TRACKER_DROPS("Pending section updates dropped with no tracking player"),
         CLIENT_FRAMES("Client render frames observed"),
         CLIENT_BLOCK_UPDATES_APPLIED("Client silent block removals applied"),
+        CLIENT_BLOCK_LIGHT_CHECKS("Excavator AIR writes that called client light checkBlock"),
+        CLIENT_BLOCK_LIGHT_CHECKS_SUPPRESSED("Excavator AIR light checkBlock calls suppressed by NO_LIGHT"),
+        CLIENT_LIGHT_SECTION_STATUS("Excavator AIR writes that updated client light section status"),
+        CLIENT_LIGHT_SECTION_STATUS_SUPPRESSED("Excavator AIR light section status changes suppressed by NO_LIGHT"),
+        CLIENT_LIGHT_ENGINE_RUNS("Client light propagation runLightUpdates invocations"),
+        CLIENT_LIGHT_ENGINE_WORK_UNITS("Client light engine runLightUpdates returned work units"),
+        CLIENT_LIGHT_ENGINE_PENDING_BEFORE("Client light propagation calls with pending work before run"),
+        CLIENT_BATCHED_LIGHT_QUEUED("Unique LAYERS row-light positions staged"),
+        CLIENT_BATCHED_LIGHT_DUPLICATES("Duplicate LAYERS row-light positions merged"),
+        CLIENT_BATCHED_LIGHT_SUBMITTED("LAYERS row-light positions submitted to vanilla"),
+        CLIENT_BATCHED_LIGHT_SECTIONS_FLUSHED("LAYERS row-light sections flushed independently of meshes"),
+        CLIENT_ROW_LIGHT_PENDING_SECTIONS_PEAK("Peak row-light sections waiting for a short flush window"),
+        CLIENT_ROW_LIGHT_UNLOADED_DROPS("Row-light sections dropped because their chunk unloaded"),
         CLIENT_BLOCK_SYNC_POSITIONS_SKIPPED("Client block-sync positions skipped by debug mode"),
         CLIENT_REMESH_SECTIONS_SUPPRESSED("Client section remesh requests suppressed by debug mode"),
         CLIENT_REMESH_CATCHUP_SECTIONS("Client suppressed sections queued for catch-up remesh"),
@@ -239,6 +279,23 @@ public final class ExcavatorProfiler {
         FORCE_FIELDS_FULL_GEOMETRY("Force fields rendered with full geometry"),
         FORCE_FIELDS_MID_GEOMETRY("Force fields rendered with medium geometry"),
         FORCE_FIELDS_FAR_GEOMETRY("Force fields rendered with far geometry"),
+        FORCE_FIELD_LEGACY_VISIBLE("Legacy force fields passing the whole-effect frustum"),
+        FORCE_FIELD_LEGACY_CULLED("Legacy force fields rejected by the whole-effect frustum"),
+        FORCE_FIELD_LEGACY_INACTIVE("Legacy outlines with inactive selection edges"),
+        FORCE_FIELD_LEGACY_GRID_LINES("Legacy force-field grid line segments emitted"),
+        FORCE_FIELD_GPU_VISIBLE("GPU force fields passing the whole-effect frustum"),
+        FORCE_FIELD_GPU_CULLED("GPU force fields rejected by the whole-effect frustum"),
+        FORCE_FIELD_GPU_TRACKED("GPU force-field track submissions"),
+        FORCE_FIELD_GPU_CHANGED("GPU force-field records dirtied by tracking"),
+        FORCE_FIELD_GPU_FLUSHES("GPU force-field flushes with records"),
+        FORCE_FIELD_GPU_ACTIVE_RECORD_SAMPLES("GPU force-field resident records summed across flushes"),
+        FORCE_FIELD_GPU_NOT_TRACKED_SAMPLES("GPU force-field records not resubmitted in a flush"),
+        FORCE_FIELD_GPU_DIRTY_PAGES("GPU force-field dirty pages uploaded"),
+        FORCE_FIELD_GPU_RECORD_UPLOAD_BYTES("GPU force-field record upload bytes"),
+        FORCE_FIELD_GPU_FRAME_UPLOAD_BYTES("GPU force-field frame uniform upload bytes"),
+        FORCE_FIELD_GPU_DRAW_INSTANCES("GPU force-field instances drawn, including retained"),
+        FORCE_FIELD_GPU_DRAW_VERTICES("GPU force-field submitted vertices (before shader cull)"),
+        FORCE_FIELD_GPU_MAX_GRID_CAPACITY("GPU force-field template grid capacity (peak)"),
         LASERS_FULL_RENDERED("Full-geometry lasers rendered"),
         LASERS_MID_RENDERED("Medium-distance 3-line lasers rendered"),
         LASERS_FAR_RENDERED("Far-distance 1-line lasers rendered"),
@@ -286,7 +343,41 @@ public final class ExcavatorProfiler {
         TRANSPORT_MARKER_PRIMITIVES_EMITTED("Frame-wide transport primitives emitted"),
         TRANSPORT_MARKER_BATCH_FLUSHES("Frame-wide transport primitive flushes"),
         LARGE_TRANSPORT_MARKERS_EMITTED("Frame-wide large transport markers emitted"),
-        SMALL_TRANSPORT_MARKERS_EMITTED("Frame-wide small transport markers emitted");
+        SMALL_TRANSPORT_MARKERS_EMITTED("Frame-wide small transport markers emitted"),
+        GPU_FORCE_FIELD_ACTIVE_INSTANCES("Active GPU force-field instances"),
+        GPU_FORCE_FIELD_RECORD_UPLOADS("GPU force-field records uploaded"),
+        GPU_FORCE_FIELD_RECORD_REMOVALS("GPU force-field records removed"),
+        GPU_FORCE_FIELD_DRAW_SUBMISSIONS("GPU force-field draw submissions"),
+        GPU_LASER_ACTIVE_OWNERS("GPU laser active excavator owners"),
+        GPU_LASER_ACTIVE_LASERS("GPU laser active instances"),
+        GPU_LASER_OWNER_UPLOADS("GPU laser owner records uploaded"),
+        GPU_LASER_UPLOADS("GPU laser records uploaded"),
+        GPU_LASER_REMOVALS("GPU laser records removed"),
+        GPU_LASER_DRAWS("GPU laser draw submissions"),
+        GPU_TRANSPORT_ACTIVE_OWNERS("GPU transport owners"),
+        GPU_TRANSPORT_ACTIVE_INSTANCES("GPU transport instances"),
+        GPU_TRANSPORT_ALLOCATED_PAGES("GPU transport allocated pages"),
+        GPU_TRANSPORT_OWNER_UPLOADS("GPU transport owner uploads"),
+        GPU_TRANSPORT_UPLOADS("GPU transport records uploaded"),
+        GPU_TRANSPORT_UV_UPLOADS("GPU transport UV records uploaded"),
+        GPU_TRANSPORT_LIGHT_UPLOADS("GPU transport light records uploaded"),
+        GPU_TRANSPORT_REMOVALS("GPU transport records removed"),
+        GPU_TRANSPORT_DRAWS("GPU transport draw submissions"),
+        GPU_TRANSPORT_CUBE_DRAWS("GPU transport cube draw submissions"),
+        GPU_TRANSPORT_CUBE_PAGE_REJECTS("GPU transport cube pages rejected by trajectory bound"),
+        GPU_TRANSPORT_CUBE_PAGE_CHECKS("GPU transport cube pages checked"),
+        GPU_TRANSPORT_DIRTY_PAGES("GPU transport dirty pages uploaded"),
+        GPU_TRANSPORT_DIRTY_RANGES("GPU transport dirty ranges uploaded"),
+        GPU_TRANSPORT_BUFFER_WRITE_COMMANDS("GPU transport buffer write commands"),
+        GPU_TRANSPORT_BUFFER_WRITE_BYTES("GPU transport buffer write bytes"),
+        GPU_TRANSPORT_REGION_LIGHT_HITS("GPU 16^3 region light cache hits"),
+        GPU_TRANSPORT_REGION_LIGHT_MISSES("GPU 16^3 region light cache misses"),
+        GPU_TRANSPORT_REGION_LIGHT_WORLD_SAMPLES("GPU 16^3 region actual world light samples"),
+        GPU_TRANSPORT_REGION_LIGHT_UNLOADED("GPU 16^3 region unloaded fallbacks"),
+        GPU_TRANSPORT_REGION_LIGHT_RESETS("GPU 16^3 region cache cap resets"),
+        GPU_TRANSPORT_PRIORITY_ADMISSIONS("GPU distance-priority records admitted"),
+        GPU_TRANSPORT_PRIORITY_EVICTED_RECORDS("GPU distance-priority records evicted"),
+        GPU_TRANSPORT_LIMIT_SKIPS("GPU transport instances skipped at cap");
 
         private final String label;
 
@@ -315,6 +406,7 @@ public final class ExcavatorProfiler {
     }
 
     private static final Section[] SECTIONS = Section.values();
+    private static final ForceFieldSubsection[] FORCE_FIELD_SUBSECTIONS = ForceFieldSubsection.values();
     private static final TransportSubsection[] TRANSPORT_SUBSECTIONS = TransportSubsection.values();
     private static final Counter[] COUNTERS = Counter.values();
 
@@ -322,6 +414,9 @@ public final class ExcavatorProfiler {
     private static final LongAdder[] CALLS = createAdders(SECTIONS.length);
     private static final AtomicLong[] MAX_NANOS = createAtomicLongs(SECTIONS.length);
 
+    private static final LongAdder[] FORCE_FIELD_SUB_TOTAL_NANOS = createAdders(FORCE_FIELD_SUBSECTIONS.length);
+    private static final LongAdder[] FORCE_FIELD_SUB_CALLS = createAdders(FORCE_FIELD_SUBSECTIONS.length);
+    private static final AtomicLong[] FORCE_FIELD_SUB_MAX_NANOS = createAtomicLongs(FORCE_FIELD_SUBSECTIONS.length);
 
     private static final LongAdder[] TRANSPORT_SUB_TOTAL_NANOS = createAdders(TRANSPORT_SUBSECTIONS.length);
     private static final LongAdder[] TRANSPORT_SUB_CALLS = createAdders(TRANSPORT_SUBSECTIONS.length);
@@ -329,6 +424,12 @@ public final class ExcavatorProfiler {
 
     private static final LongAdder[] COUNTER_VALUES = createAdders(COUNTERS.length);
     private static final AtomicLong[] COUNTER_MAX_VALUES = createAtomicLongs(COUNTERS.length);
+    private static final AtomicLong gpuForceFieldActiveInstances = new AtomicLong();
+    private static final AtomicLong gpuLaserActiveOwners = new AtomicLong();
+    private static final AtomicLong gpuLaserActiveLasers = new AtomicLong();
+    private static final AtomicLong gpuTransportOwners = new AtomicLong();
+    private static final AtomicLong gpuTransportInstances = new AtomicLong();
+    private static final AtomicLong gpuTransportPages = new AtomicLong();
 
     private static volatile boolean enabled;
     private static volatile long startedAtNanos;
@@ -369,6 +470,28 @@ public final class ExcavatorProfiler {
         updateMax(MAX_NANOS[index], nanos);
     }
 
+    public static long begin(ForceFieldSubsection subsection) {
+        return enabled ? System.nanoTime() : 0L;
+    }
+
+    public static long begin(boolean profiling, ForceFieldSubsection subsection) {
+        return profiling ? System.nanoTime() : 0L;
+    }
+
+    public static void end(ForceFieldSubsection subsection, long startNanos) {
+        if (startNanos == 0L) return;
+        long sessionStart = startedAtNanos;
+        if (sessionStart == 0L || startNanos < sessionStart) return;
+        long stop = stoppedAtNanos;
+        if (!enabled && stop != 0L && startNanos > stop) return;
+        long endNanos = (!enabled && stop != 0L) ? stop : System.nanoTime();
+        long nanos = endNanos - startNanos;
+        if (nanos < 0L) return;
+        int index = subsection.ordinal();
+        FORCE_FIELD_SUB_TOTAL_NANOS[index].add(nanos);
+        FORCE_FIELD_SUB_CALLS[index].increment();
+        updateMax(FORCE_FIELD_SUB_MAX_NANOS[index], nanos);
+    }
 
     public static long begin(TransportSubsection subsection) {
         return enabled ? System.nanoTime() : 0L;
@@ -427,6 +550,30 @@ public final class ExcavatorProfiler {
             COUNTER_VALUES[Counter.NEXT_TARGET_EXHAUSTED_SCANS.ordinal()].increment();
             COUNTER_VALUES[Counter.NEXT_TARGET_EXHAUSTED_SCAN_LOOKUPS.ordinal()].add(lookups);
         }
+    }
+
+    public static void recordGpuForceFieldActiveInstances(int count) {
+        if (!enabled) return;
+        gpuForceFieldActiveInstances.set(count);
+        recordMax(Counter.GPU_FORCE_FIELD_ACTIVE_INSTANCES, count);
+    }
+
+    public static void recordGpuLaserActive(int ownerCount, int laserCount) {
+        if (!enabled) return;
+        gpuLaserActiveOwners.set(ownerCount);
+        gpuLaserActiveLasers.set(laserCount);
+        recordMax(Counter.GPU_LASER_ACTIVE_OWNERS, ownerCount);
+        recordMax(Counter.GPU_LASER_ACTIVE_LASERS, laserCount);
+    }
+
+    public static void recordGpuTransportActive(int ownerCount, int transportCount, int pageCount) {
+        if (!enabled) return;
+        gpuTransportOwners.set(ownerCount);
+        gpuTransportInstances.set(transportCount);
+        gpuTransportPages.set(pageCount);
+        recordMax(Counter.GPU_TRANSPORT_ACTIVE_OWNERS, ownerCount);
+        recordMax(Counter.GPU_TRANSPORT_ACTIVE_INSTANCES, transportCount);
+        recordMax(Counter.GPU_TRANSPORT_ALLOCATED_PAGES, pageCount);
     }
 
     public static void recordMax(Counter counter, long value) {
@@ -545,9 +692,12 @@ public final class ExcavatorProfiler {
         addSummaryTiming(lines, "Block update batching", Section.BLOCK_UPDATE_PACKET_SEND);
         addSummaryTiming(lines, "Grouped block packet send", Section.BLOCK_MULTI_PACKET_SEND);
         addSummaryTiming(lines, "Client silent apply", Section.CLIENT_BLOCK_UPDATE_APPLY);
+        addSummaryTiming(lines, "Client light propagation", Section.CLIENT_LIGHT_PROPAGATION);
         addSummaryTiming(lines, "Client section-dirty flush", Section.CLIENT_SECTION_DIRTY_FLUSH);
         addSummaryTiming(lines, "Client visual ingestion", Section.CLIENT_VISUAL_INGESTION);
         addSummaryTiming(lines, "Transport preparation", Section.CLIENT_VISUAL_TRANSPORT_PREPARATION);
+        addSummaryTiming(lines, "GPU transport sync", Section.GPU_TRANSPORT_TICK_SYNC);
+        addSummaryTiming(lines, "GPU light preparation", Section.GPU_TRANSPORT_LIGHT_PREPARATION);
 
         lines.add("");
         lines.add("Rendering:");
@@ -565,11 +715,11 @@ public final class ExcavatorProfiler {
 
         lines.add("");
         lines.add("Correctness:");
+        lines.add("  Unloaded laser targets skipped: " + formatCount(getCounter(Counter.LASER_COMPLETIONS_SKIPPED_UNLOADED)));
+        lines.add("  Failed block removals retained: " + formatCount(getCounter(Counter.BLOCK_REMOVALS_FAILED_COLUMN_RETAINED)));
         lines.add("  Suppressed water ticks / inbound flows: "
                 + formatCount(getCounter(Counter.FLUID_TICKS_SUPPRESSED)) + " / "
                 + formatCount(getCounter(Counter.FLUID_ENTRIES_SUPPRESSED)));
-        lines.add("  Unloaded laser targets skipped: " + formatCount(getCounter(Counter.LASER_COMPLETIONS_SKIPPED_UNLOADED)));
-        lines.add("  Failed block removals retained: " + formatCount(getCounter(Counter.BLOCK_REMOVALS_FAILED_COLUMN_RETAINED)));
         lines.add("  Unloaded storage retries skipped: " + formatCount(getCounter(Counter.STORAGE_RETRIES_SKIPPED_UNLOADED)));
         lines.add("  Detailed developer report: /excavatorprofiler detailed");
         return finish(lines);
@@ -582,6 +732,18 @@ public final class ExcavatorProfiler {
         if (!hasStarted()) return finish(lines);
 
         for (Section section : SECTIONS) addDetailedTiming(lines, section);
+
+        lines.add("    Force-field CPU breakdown (10: geometry callback in Legacy, flush in GPU):");
+        for (ForceFieldSubsection subsection : FORCE_FIELD_SUBSECTIONS) {
+            int index = subsection.ordinal();
+            long calls = FORCE_FIELD_SUB_CALLS[index].sum();
+            long total = FORCE_FIELD_SUB_TOTAL_NANOS[index].sum();
+            long max = FORCE_FIELD_SUB_MAX_NANOS[index].get();
+            lines.add(String.format(Locale.ROOT,
+                    "       %-39s total %9s | avg %9s | max %9s | calls %,d",
+                    subsection.label(), formatNanos(total),
+                    formatNanos(calls == 0L ? 0L : total / calls), formatNanos(max), calls));
+        }
 
         lines.add("    Transport breakdown (inside section 12):");
         for (TransportSubsection subsection : TRANSPORT_SUBSECTIONS) {
@@ -726,13 +888,11 @@ public final class ExcavatorProfiler {
                 getCounter(Counter.FAST_REMOVAL_ELIGIBILITY_CACHE_HITS), fastEligibilityLookups));
         long cachedLoot = getCounter(Counter.DETERMINISTIC_LOOT_CACHE_HITS);
         long normalLoot = getCounter(Counter.NORMAL_LOOT_TABLE_CALLS);
-        lines.add("  Deterministic loot cache hit share: " + formatPercent(cachedLoot, cachedLoot + normalLoot));
-        lines.add("  Deterministic loot cache hits / misses: "
-                + formatCount(cachedLoot) + " / "
-                + formatCount(getCounter(Counter.DETERMINISTIC_LOOT_CACHE_MISSES)));
-        lines.add("  Compiled loot rules fixed / fractional / fallback: "
-                + formatCount(getCounter(Counter.LOOT_TABLE_COMPILED_FIXED)) + " / "
-                + formatCount(getCounter(Counter.LOOT_TABLE_COMPILED_EXPECTED)) + " / "
+        String lootHitRate = cachedLoot + normalLoot == 0L ? "n/a"
+                : String.format(Locale.ROOT, "%.2f%%", 100.0 * cachedLoot / (cachedLoot + normalLoot));
+        lines.add("  Loot cache: " + lootHitRate + " hits | rules constant/fractional/fallback: "
+                + formatCount(getCounter(Counter.LOOT_TABLE_COMPILED_FIXED)) + "/"
+                + formatCount(getCounter(Counter.LOOT_TABLE_COMPILED_EXPECTED)) + "/"
                 + formatCount(getCounter(Counter.LOOT_TABLE_INSPECTION_FALLBACKS)));
         lines.add("  Storage capacity checks: " + formatCount(getCounter(Counter.SINGLE_STACK_RESERVATION_CHECKS)));
         lines.add("  Delivery batches/stacks inserted: "
@@ -789,6 +949,26 @@ public final class ExcavatorProfiler {
         long clientUniqueDirty = getCounter(Counter.CLIENT_UNIQUE_SECTION_DIRTY_CALLS);
         lines.add("  Client silent block removals applied: " + formatCount(
                 getCounter(Counter.CLIENT_BLOCK_UPDATES_APPLIED)));
+        lines.add("  Excavator AIR lighting checkBlock called / suppressed: "
+                + formatCount(getCounter(Counter.CLIENT_BLOCK_LIGHT_CHECKS)) + " / "
+                + formatCount(getCounter(Counter.CLIENT_BLOCK_LIGHT_CHECKS_SUPPRESSED)));
+        lines.add("  Excavator AIR lighting section status called / suppressed: "
+                + formatCount(getCounter(Counter.CLIENT_LIGHT_SECTION_STATUS)) + " / "
+                + formatCount(getCounter(Counter.CLIENT_LIGHT_SECTION_STATUS_SUPPRESSED)));
+        lines.add("  Client lighting runs / runs with pending work / returned work units: "
+                + formatCount(getCounter(Counter.CLIENT_LIGHT_ENGINE_RUNS)) + " / "
+                + formatCount(getCounter(Counter.CLIENT_LIGHT_ENGINE_PENDING_BEFORE)) + " / "
+                + formatCount(getCounter(Counter.CLIENT_LIGHT_ENGINE_WORK_UNITS)));
+        lines.add("  Client light propagation average CPU/frame: "
+                + formatPerTickNanos(totalNanos(Section.CLIENT_LIGHT_PROPAGATION), clientFrames));
+        lines.add("  Row-light unique positions queued / submitted / merged: "
+                + formatCount(getCounter(Counter.CLIENT_BATCHED_LIGHT_QUEUED)) + " / "
+                + formatCount(getCounter(Counter.CLIENT_BATCHED_LIGHT_SUBMITTED)) + " / "
+                + formatCount(getCounter(Counter.CLIENT_BATCHED_LIGHT_DUPLICATES)));
+        lines.add("  Row-light sections flushed / peak pending / unloaded drops: "
+                + formatCount(getCounter(Counter.CLIENT_BATCHED_LIGHT_SECTIONS_FLUSHED)) + " / "
+                + formatCount(getCounter(Counter.CLIENT_ROW_LIGHT_PENDING_SECTIONS_PEAK)) + " / "
+                + formatCount(getCounter(Counter.CLIENT_ROW_LIGHT_UNLOADED_DROPS)));
         lines.add("  Client block-sync positions skipped by debug mode: " + formatCount(
                 getCounter(Counter.CLIENT_BLOCK_SYNC_POSITIONS_SKIPPED)));
         lines.add("  Client remesh sections suppressed / catch-up queued by debug mode: "
@@ -886,13 +1066,13 @@ public final class ExcavatorProfiler {
                 + formatCount(getCounter(Counter.CLIENT_VISUAL_LIGHT_LOOKUPS)));
         lines.add("");
         lines.add("Correctness:");
-        lines.add("  Suppressed water ticks / inbound flows: "
-                + formatCount(getCounter(Counter.FLUID_TICKS_SUPPRESSED)) + " / "
-                + formatCount(getCounter(Counter.FLUID_ENTRIES_SUPPRESSED)));
         lines.add("  Laser completions skipped - target chunk unloaded: "
                 + formatCount(getCounter(Counter.LASER_COMPLETIONS_SKIPPED_UNLOADED)));
         lines.add("  Block removals failed - column retained: "
                 + formatCount(getCounter(Counter.BLOCK_REMOVALS_FAILED_COLUMN_RETAINED)));
+        lines.add("  Water fluid ticks suppressed / inbound water placements prevented: "
+                + formatCount(getCounter(Counter.FLUID_TICKS_SUPPRESSED)) + " / "
+                + formatCount(getCounter(Counter.FLUID_ENTRIES_SUPPRESSED)));
         lines.add("  Storage retries skipped - target chunk unloaded: "
                 + formatCount(getCounter(Counter.STORAGE_RETRIES_SKIPPED_UNLOADED)));
 
@@ -918,6 +1098,77 @@ public final class ExcavatorProfiler {
                 + formatPercent(fullFields, fields) + " / "
                 + formatPercent(midFields, fields) + " / "
                 + formatPercent(farFields, fields));
+        lines.add("  Force-field visibility, Legacy visible / culled / inactive: "
+                + formatCount(getCounter(Counter.FORCE_FIELD_LEGACY_VISIBLE)) + " / "
+                + formatCount(getCounter(Counter.FORCE_FIELD_LEGACY_CULLED)) + " / "
+                + formatCount(getCounter(Counter.FORCE_FIELD_LEGACY_INACTIVE)));
+        lines.add("  Force-field visibility, GPU visible / culled: "
+                + formatCount(getCounter(Counter.FORCE_FIELD_GPU_VISIBLE)) + " / "
+                + formatCount(getCounter(Counter.FORCE_FIELD_GPU_CULLED)));
+        lines.add("  Legacy grid line segments emitted: "
+                + formatCount(getCounter(Counter.FORCE_FIELD_LEGACY_GRID_LINES)));
+        long forceFieldLegacyCpu = FORCE_FIELD_SUB_TOTAL_NANOS[ForceFieldSubsection.LEGACY_SUBMIT.ordinal()].sum()
+                + totalNanos(Section.FORCE_FIELD_RENDER);
+        long forceFieldGpuCpu = FORCE_FIELD_SUB_TOTAL_NANOS[ForceFieldSubsection.GPU_SUBMIT.ordinal()].sum()
+                + totalNanos(Section.FORCE_FIELD_RENDER);
+        lines.add("  Force-field measured CPU/frame (submit+geometry Legacy; track+flush GPU): "
+                + "Legacy " + formatPerTickNanos(forceFieldLegacyCpu, clientFrames) + " | GPU "
+                + formatPerTickNanos(forceFieldGpuCpu, clientFrames));
+        lines.add("  GPU tracked submissions / changed records: "
+                + formatCount(getCounter(Counter.FORCE_FIELD_GPU_TRACKED)) + " / "
+                + formatCount(getCounter(Counter.FORCE_FIELD_GPU_CHANGED)));
+        lines.add("  GPU resident / not-tracked instances per flush (sampled avg): "
+                + formatRatio(getCounter(Counter.FORCE_FIELD_GPU_ACTIVE_RECORD_SAMPLES),
+                        getCounter(Counter.FORCE_FIELD_GPU_FLUSHES)) + " / "
+                + formatRatio(getCounter(Counter.FORCE_FIELD_GPU_NOT_TRACKED_SAMPLES),
+                        getCounter(Counter.FORCE_FIELD_GPU_FLUSHES)));
+        lines.add("  GPU dirty pages / record bytes / frame bytes: "
+                + formatCount(getCounter(Counter.FORCE_FIELD_GPU_DIRTY_PAGES)) + " / "
+                + formatCount(getCounter(Counter.FORCE_FIELD_GPU_RECORD_UPLOAD_BYTES)) + " / "
+                + formatCount(getCounter(Counter.FORCE_FIELD_GPU_FRAME_UPLOAD_BYTES)));
+        lines.add("  GPU draw instances / vertices / max grid capacity: "
+                + formatCount(getCounter(Counter.FORCE_FIELD_GPU_DRAW_INSTANCES)) + " / "
+                + formatCount(getCounter(Counter.FORCE_FIELD_GPU_DRAW_VERTICES)) + " / "
+                + formatCount(getMaxCounter(Counter.FORCE_FIELD_GPU_MAX_GRID_CAPACITY)));
+        lines.add("  Force-field timings: CPU only (GPU draw = submission, not shader execution).");
+        lines.add("  GPU force-field active current / peak: "
+                + formatCount(gpuForceFieldActiveInstances.get()) + " / "
+                + formatCount(getMaxCounter(Counter.GPU_FORCE_FIELD_ACTIVE_INSTANCES)));
+        lines.add("  GPU force-field uploads / removals / draws: "
+                + formatCount(getCounter(Counter.GPU_FORCE_FIELD_RECORD_UPLOADS)) + " / "
+                + formatCount(getCounter(Counter.GPU_FORCE_FIELD_RECORD_REMOVALS)) + " / "
+                + formatCount(getCounter(Counter.GPU_FORCE_FIELD_DRAW_SUBMISSIONS)));
+        lines.add("  GPU laser owners / lasers current: "
+                + formatCount(gpuLaserActiveOwners.get()) + " / " + formatCount(gpuLaserActiveLasers.get()));
+        lines.add("  GPU laser uploads / removals / draws: "
+                + formatCount(getCounter(Counter.GPU_LASER_UPLOADS)) + " / "
+                + formatCount(getCounter(Counter.GPU_LASER_REMOVALS)) + " / "
+                + formatCount(getCounter(Counter.GPU_LASER_DRAWS)));
+        lines.add("  GPU transport owners / instances / pages current: "
+                + formatCount(gpuTransportOwners.get()) + " / "
+                + formatCount(gpuTransportInstances.get()) + " / "
+                + formatCount(gpuTransportPages.get()));
+        lines.add("  GPU transport uploads / UV / light / removals: "
+                + formatCount(getCounter(Counter.GPU_TRANSPORT_UPLOADS)) + " / "
+                + formatCount(getCounter(Counter.GPU_TRANSPORT_UV_UPLOADS)) + " / "
+                + formatCount(getCounter(Counter.GPU_TRANSPORT_LIGHT_UPLOADS)) + " / "
+                + formatCount(getCounter(Counter.GPU_TRANSPORT_REMOVALS)));
+        lines.add("  GPU transport draws / cube draws: "
+                + formatCount(getCounter(Counter.GPU_TRANSPORT_DRAWS)) + " / "
+                + formatCount(getCounter(Counter.GPU_TRANSPORT_CUBE_DRAWS)));
+        lines.add("  GPU buffer writes / bytes: "
+                + formatCount(getCounter(Counter.GPU_TRANSPORT_BUFFER_WRITE_COMMANDS)) + " / "
+                + formatCount(getCounter(Counter.GPU_TRANSPORT_BUFFER_WRITE_BYTES)));
+        lines.add("  GPU region light hits / misses / world / unloaded / resets: "
+                + formatCount(getCounter(Counter.GPU_TRANSPORT_REGION_LIGHT_HITS)) + " / "
+                + formatCount(getCounter(Counter.GPU_TRANSPORT_REGION_LIGHT_MISSES)) + " / "
+                + formatCount(getCounter(Counter.GPU_TRANSPORT_REGION_LIGHT_WORLD_SAMPLES)) + " / "
+                + formatCount(getCounter(Counter.GPU_TRANSPORT_REGION_LIGHT_UNLOADED)) + " / "
+                + formatCount(getCounter(Counter.GPU_TRANSPORT_REGION_LIGHT_RESETS)));
+        lines.add("  GPU distance-priority admitted / evicted: "
+                + formatCount(getCounter(Counter.GPU_TRANSPORT_PRIORITY_ADMISSIONS)) + " / "
+                + formatCount(getCounter(Counter.GPU_TRANSPORT_PRIORITY_EVICTED_RECORDS)));
+        lines.add("  GPU transport cap skips: " + formatCount(getCounter(Counter.GPU_TRANSPORT_LIMIT_SKIPS)));
         lines.add("  Laser FULL / MID / FAR (classified): "
                 + formatPercent(fullLasers, laserCandidates) + " / "
                 + formatPercent(midLaserCandidates, laserCandidates) + " / "
@@ -1064,6 +1315,7 @@ public final class ExcavatorProfiler {
     private static void addHeader(List<String> lines, ReportContext context, boolean detailed) {
         lines.add("========== Excavator Profiler" + (detailed ? " - Detailed" : "") + " ==========");
         lines.add("Implementation: " + IMPLEMENTATION_VERSION);
+        lines.add("Client renderer: " + "LEGACY");
         lines.add("Status: " + (enabled ? "RUNNING" : "STOPPED")
                 + " | interval: " + String.format(Locale.ROOT, "%.2f s", context.wallSeconds));
         long clientFrames = getCounter(Counter.CLIENT_FRAMES);
@@ -1179,11 +1431,20 @@ public final class ExcavatorProfiler {
         for (LongAdder adder : TOTAL_NANOS) adder.reset();
         for (LongAdder adder : CALLS) adder.reset();
         for (AtomicLong max : MAX_NANOS) max.set(0L);
+        for (LongAdder adder : FORCE_FIELD_SUB_TOTAL_NANOS) adder.reset();
+        for (LongAdder adder : FORCE_FIELD_SUB_CALLS) adder.reset();
+        for (AtomicLong max : FORCE_FIELD_SUB_MAX_NANOS) max.set(0L);
         for (LongAdder adder : TRANSPORT_SUB_TOTAL_NANOS) adder.reset();
         for (LongAdder adder : TRANSPORT_SUB_CALLS) adder.reset();
         for (AtomicLong max : TRANSPORT_SUB_MAX_NANOS) max.set(0L);
         for (LongAdder counter : COUNTER_VALUES) counter.reset();
         for (AtomicLong max : COUNTER_MAX_VALUES) max.set(0L);
+        gpuForceFieldActiveInstances.set(0L);
+        gpuLaserActiveOwners.set(0L);
+        gpuLaserActiveLasers.set(0L);
+        gpuTransportOwners.set(0L);
+        gpuTransportInstances.set(0L);
+        gpuTransportPages.set(0L);
     }
 
     private static void updateMax(AtomicLong target, long value) {

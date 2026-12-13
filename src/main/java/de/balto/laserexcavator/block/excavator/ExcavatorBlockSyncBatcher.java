@@ -47,7 +47,7 @@ public final class ExcavatorBlockSyncBatcher {
 
     private ExcavatorBlockSyncBatcher() {}
 
-    public static void queueRemoval(ServerLevel level, BlockPos pos) {
+    public static void queueRemoval(ServerLevel level, BlockPos pos, boolean rowSweep) {
         if (LaserExcavatorConfig.suppressBlockUpdateNetworkPayloads()) {
             return;
         }
@@ -62,7 +62,8 @@ public final class ExcavatorBlockSyncBatcher {
             pendingLevel.sections.put(sectionKey, pending);
             pendingLevel.schedule(pending, gameTime + NEAR_DELAY_TICKS - 1L);
         }
-        pending.add(SectionPos.sectionRelativePos(pos));
+        short packed = SectionPos.sectionRelativePos(pos);
+        pending.add(rowSweep ? (short) (packed | 0x1000) : packed);
         pending.lastQueuedGameTime = gameTime;
 
         // Only eligible MID sections need rescheduling when additions arrive.
@@ -229,12 +230,12 @@ public final class ExcavatorBlockSyncBatcher {
             if (!section.hasOnlyAir()) {
                 int validCount = 0;
                 for (int i = 0; i < count; i++) {
-                    short packed = localPositions[i];
+                    short packed = (short) (localPositions[i] & 0x0FFF);
                     if (section.getBlockState(
                             SectionPos.sectionRelativeX(packed),
                             SectionPos.sectionRelativeY(packed),
                             SectionPos.sectionRelativeZ(packed)
-                    ).isAir()) localPositions[validCount++] = packed;
+                    ).isAir()) localPositions[validCount++] = localPositions[i];
                 }
                 if (validCount == 0) return;
                 count = validCount;

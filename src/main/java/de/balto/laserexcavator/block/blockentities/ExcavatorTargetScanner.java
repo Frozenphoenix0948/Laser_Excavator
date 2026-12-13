@@ -147,7 +147,7 @@ final class ExcavatorTargetScanner {
                 return result;
             }
 
-            int start = Math.min(startY, level.getMaxBuildHeight() - 1);
+            int start = Math.min(startY, (level.getMaxBuildHeight() - 1));
             int min = Math.max(minY, level.getMinBuildHeight());
             Set<Block> unbreakable = LaserExcavatorConfig.unbreakableBlocks();
             cursor.set(x, start, z);
@@ -191,7 +191,7 @@ final class ExcavatorTargetScanner {
                 return noSurface();
             }
 
-            int start = Math.min(startY, level.getMaxBuildHeight() - 1);
+            int start = Math.min(startY, (level.getMaxBuildHeight() - 1));
             int min = Math.max(minY, level.getMinBuildHeight());
             Set<Block> unbreakable = LaserExcavatorConfig.unbreakableBlocks();
             attempted = true;
@@ -307,9 +307,7 @@ final class ExcavatorTargetScanner {
                 sampledBlocks += lookups;
                 sampledFiltered += filterSkips;
                 if (sampledBlocks >= ADAPTIVE_SAMPLE_SIZE) {
-                    paletteMode = paletteMode
-                            ? sampledFiltered * 5 >= sampledBlocks
-                            : sampledFiltered * 5 >= sampledBlocks * 3;
+                    paletteMode = paletteMode ? sampledFiltered * 5 >= sampledBlocks : sampledFiltered * 5 >= sampledBlocks * 3;
                     sampledBlocks = 0;
                     sampledFiltered = 0;
                 }

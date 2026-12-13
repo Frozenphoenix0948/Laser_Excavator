@@ -2,23 +2,18 @@ package de.balto.laserexcavator.screen;
 
 import de.balto.laserexcavator.config.LaserExcavatorClientConfig;
 import de.balto.laserexcavator.config.LaserExcavatorClientConfig.RenderPreset;
-import de.balto.laserexcavator.config.LaserExcavatorClientConfig.TransportRenderMode;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
 import net.neoforged.neoforge.common.ModConfigSpec;
 
-import java.util.ArrayList;
 import java.util.List;
+import java.util.function.BooleanSupplier;
 import java.util.function.DoubleConsumer;
 import java.util.function.DoubleSupplier;
 
 import static de.balto.laserexcavator.screen.ExcavatorUiStyle.*;
-
-/**
- * This class contains the screen used for the advanced settings.
- */
 
 public final class ExcavatorRenderAdvancedScreen extends Screen {
     private static final List<Group> GROUPS = List.of(
@@ -26,11 +21,14 @@ public final class ExcavatorRenderAdvancedScreen extends Screen {
                     ints("Render distance", "Distance in blocks where all rendering is stopped.", Impact.HIGH, LaserExcavatorClientConfig.RENDER_DISTANCE, 16, 2048),
                     ints("Ingestion budget", "Time the client is allowed to use per tick to process incoming transport packages. 0 disables it.", Impact.MEDIUM, LaserExcavatorClientConfig.VISUAL_INGESTION_BUDGET_MICROS, 0, 50000)),
             group("Lasers", 0,
+                    checkbox("Lasers", "Enable laser visuals. When unchecked, laser payload bodies are skipped during decoding and active beams disappear.", Impact.MEDIUM, LaserExcavatorClientConfig.LASERS_ENABLED),
                     ints("Laser lifetime", "The time a laser is rendered. Does not change mining speed or FE use.", Impact.MEDIUM, LaserExcavatorClientConfig.LASER_VISUAL_DURATION_TICKS, 1, 200),
                     ints("Max lasers", "Maximum number of lasers rendered per excavator.", Impact.MEDIUM, LaserExcavatorClientConfig.MAX_LASERS_PER_EXCAVATOR, 1, 4096),
                     doubles("Mid LOD", "Distance where lasers switch from 3D geometry to a camera-facing three-line beam.", Impact.LOW, LaserExcavatorClientConfig.LASER_MID_LOD_DISTANCE, 16, 2048),
                     doubles("Far LOD", "Distance where lasers switch from a camera-facing three-line beam to one line.", Impact.MEDIUM, LaserExcavatorClientConfig.LASER_FAR_LOD_DISTANCE, 16, 4096)),
             group("Transport Visuals", 0,
+                    checkbox("Transports", "Enable transport visuals. When unchecked, the client skips the entire transport packet body, including its item palette.", Impact.HIGH, LaserExcavatorClientConfig.TRANSPORTS_ENABLED),
+                    choice("Transport style", "Enabled transports: Normal uses cubes, billboards and LOD markers; Dots uses only low-cost markers. Does not affect network decoding.", Impact.HIGH, LaserExcavatorClientConfig.TRANSPORT_MARKERS_ONLY, LaserExcavatorClientConfig.TRANSPORTS_ENABLED, "Normal", "Dots"),
                     ints("Min block light", "Minimum block-light level used for transport lighting. Changes how bright transport blocks are", Impact.NONE, LaserExcavatorClientConfig.MIN_TRANSPORT_BLOCK_LIGHT, 0, 15),
                     doubles("Block size", "Half-size of transported blocks. Larger values make cubes and block billboards bigger.", Impact.NONE, LaserExcavatorClientConfig.BLOCK_VISUAL_HALF_SIZE, .01, 2),
                     doubles("Item size", "Half-size of non-block item billboards. Larger values make transported items bigger.", Impact.NONE, LaserExcavatorClientConfig.ITEM_VISUAL_HALF_SIZE, .01, 2),
@@ -53,16 +51,15 @@ public final class ExcavatorRenderAdvancedScreen extends Screen {
     private static final List<Setting> SETTINGS = GROUPS.stream().flatMap(g -> g.settings.stream()).toList();
 
     private final Screen parent;
-    private final List<EditBox> fields = new ArrayList<>();
+    private final EditBox[] fields = new EditBox[SETTINGS.size()];
     private final int[] rowX = new int[SETTINGS.size()], rowY = new int[SETTINGS.size()], groupY = new int[GROUPS.size()];
     private final double[] original = new double[SETTINGS.size()];
     private int scroll, maxScroll, contentTop, contentBottom, panelLeft, panelWidth, columnWidth;
     private boolean draggingScroll;
     private int dragOffset;
     private RenderPreset originalPreset;
-    private TransportRenderMode originalTransportMode;
     private boolean originalBreakEffects, snapshot;
-    private ExcavatorStyledButton breakEffectsButton, transportModeButton;
+    private ExcavatorStyledButton breakEffectsButton;
 
     public ExcavatorRenderAdvancedScreen(Screen parent) {
         super(Component.literal("Advanced Rendering"));
@@ -75,33 +72,34 @@ public final class ExcavatorRenderAdvancedScreen extends Screen {
             for (int i = 0; i < SETTINGS.size(); i++) original[i] = SETTINGS.get(i).get.getAsDouble();
             originalPreset = LaserExcavatorClientConfig.renderPreset();
             originalBreakEffects = LaserExcavatorClientConfig.EMIT_VANILLA_BREAK_EFFECTS.get();
-            originalTransportMode = LaserExcavatorClientConfig.transportRenderMode();
             snapshot = true;
         }
-        fields.clear();
         int top = 8;
         panelWidth = Math.min(width - 20, 560);
         panelLeft = (width - panelWidth) / 2;
         columnWidth = (panelWidth - 26) / 2;
         contentTop = top + 28;
-        contentBottom = height - 36;
+        contentBottom = height - 38;
         int[] y = {top + 31, top + 31};
         int settingIndex = 0;
         for (int g = 0; g < GROUPS.size(); g++) {
             Group group = GROUPS.get(g);
-            int col = group.column, x = panelLeft + 15 + col * (columnWidth + 6);
+            int col = group.column, x = columnX(col);
             groupY[g] = y[col];
             y[col] += 11;
             for (Setting setting : group.settings) {
                 int index = settingIndex++;
                 rowX[index] = x;
                 rowY[index] = y[col];
-                EditBox box = new EditBox(font, x + columnWidth - 76, y[col], 62, 14, Component.literal(setting.name));
-                box.setValue(format(setting));
-                box.setMaxLength(10);
-                box.setFilter(setting.integer ? s -> s.chars().allMatch(Character::isDigit) : s -> s.isEmpty() || s.matches("\\d*(\\.\\d*)?"));
-                box.setResponder(value -> update(index, box, value));
-                fields.add(addRenderableWidget(box));
+                if (setting.numeric()) {
+                    EditBox box = new EditBox(font, x + columnWidth - 76, y[col], 62, 14, Component.literal(setting.name));
+                    box.setValue(setting.type == SettingType.INTEGER
+                            ? Integer.toString((int) Math.round(setting.get.getAsDouble())) : trim(setting.get.getAsDouble()));
+                    box.setMaxLength(10);
+                    box.setFilter(setting.type == SettingType.INTEGER ? s -> s.chars().allMatch(Character::isDigit) : s -> s.isEmpty() || s.matches("\\d*(\\.\\d*)?"));
+                    box.setResponder(value -> update(index, box, value));
+                    fields[index] = addRenderableWidget(box);
+                }
                 y[col] += 17;
             }
             y[col] += 5;
@@ -111,19 +109,27 @@ public final class ExcavatorRenderAdvancedScreen extends Screen {
         updateFieldPositions();
         int by = height - 30;
         breakEffectsButton = addRenderableWidget(ExcavatorStyledButton.text(
-                panelLeft + 10, by, 112, 20, Component.empty(), b -> toggleBreakEffects()
-        ));
-        transportModeButton = addRenderableWidget(ExcavatorStyledButton.text(
-                panelLeft + 126, by, 122, 20, Component.empty(), b -> cycleTransportMode()
+                panelLeft + 10, by, 112, 20, Component.empty(), b -> {
+                    LaserExcavatorClientConfig.EMIT_VANILLA_BREAK_EFFECTS.set(!LaserExcavatorClientConfig.EMIT_VANILLA_BREAK_EFFECTS.get());
+                    LaserExcavatorClientConfig.RENDER_PRESET.set(RenderPreset.CUSTOM);
+                    updateToggleText();
+                }
         ));
         addRenderableWidget(ExcavatorStyledButton.text(panelLeft + panelWidth - 146, by, 64, 20, Component.literal("Cancel"), b -> cancel()));
-        addRenderableWidget(ExcavatorStyledButton.text(panelLeft + panelWidth - 78, by, 68, 20, Component.literal("Save"), b -> save()));
+        addRenderableWidget(ExcavatorStyledButton.text(panelLeft + panelWidth - 78, by, 68, 20, Component.literal("Save"), b -> {
+            LaserExcavatorClientConfig.RENDER_PRESET.set(RenderPreset.CUSTOM);
+            LaserExcavatorClientConfig.saveRendering();
+            minecraft.setScreen(parent);
+        }));
         updateToggleText();
     }
 
+    private int columnX(int column) { return panelLeft + 15 + column * (columnWidth + 6); }
+
     private void updateFieldPositions() {
-        for (int i = 0; i < fields.size(); i++) {
-            EditBox box = fields.get(i);
+        for (int i = 0; i < fields.length; i++) {
+            EditBox box = fields[i];
+            if (box == null) continue;
             int y = rowY[i] - scroll;
             box.setY(y);
             box.visible = y + box.getHeight() > contentTop && y < contentBottom;
@@ -131,7 +137,7 @@ public final class ExcavatorRenderAdvancedScreen extends Screen {
     }
 
     private void setScroll(int value) {
-        scroll = Math.max(0, Math.min(maxScroll, value));
+        scroll = Math.clamp(value, 0, maxScroll);
         updateFieldPositions();
     }
 
@@ -142,7 +148,7 @@ public final class ExcavatorRenderAdvancedScreen extends Screen {
 
     private int thumbY() {
         int range = contentBottom - contentTop - thumbHeight();
-        return contentTop + (maxScroll == 0 ? 0 : Math.round(range * (scroll / (float) maxScroll)));
+        return contentTop + Math.round(range * (scroll / (float) maxScroll));
     }
 
     private void update(int index, EditBox box, String value) {
@@ -150,58 +156,29 @@ public final class ExcavatorRenderAdvancedScreen extends Screen {
         try {
             double parsed = Double.parseDouble(value);
             if (parsed < setting.min || parsed > setting.max) throw new NumberFormatException();
-            setting.set.accept(setting.integer ? Math.rint(parsed) : parsed);
+            setting.set.accept(setting.type == SettingType.INTEGER ? Math.rint(parsed) : parsed);
             box.setTextColor(TEXT);
             LaserExcavatorClientConfig.RENDER_PRESET.set(RenderPreset.CUSTOM);
         } catch (NumberFormatException ignored) { box.setTextColor(ERROR); }
     }
 
-    private void toggleBreakEffects() {
-        LaserExcavatorClientConfig.EMIT_VANILLA_BREAK_EFFECTS.set(!LaserExcavatorClientConfig.EMIT_VANILLA_BREAK_EFFECTS.get());
-        LaserExcavatorClientConfig.RENDER_PRESET.set(RenderPreset.CUSTOM);
-        updateToggleText();
-    }
-
-    private void cycleTransportMode() {
-        TransportRenderMode next = switch (LaserExcavatorClientConfig.transportRenderMode()) {
-            case NORMAL -> TransportRenderMode.DOTS;
-            case DOTS -> TransportRenderMode.OFF;
-            case OFF -> TransportRenderMode.NORMAL;
-        };
-        LaserExcavatorClientConfig.setTransportRenderMode(next);
-        LaserExcavatorClientConfig.RENDER_PRESET.set(RenderPreset.CUSTOM);
-        updateToggleText();
-    }
-
     private void updateToggleText() {
         breakEffectsButton.setMessage(Component.literal("Break effects: " + (LaserExcavatorClientConfig.EMIT_VANILLA_BREAK_EFFECTS.get() ? "On" : "Off")));
-        transportModeButton.setMessage(Component.literal("Transports: " + LaserExcavatorClientConfig.transportRenderMode().label()));
-    }
-
-    private void save() {
-        LaserExcavatorClientConfig.RENDER_PRESET.set(RenderPreset.CUSTOM);
-        LaserExcavatorClientConfig.saveRendering();
-        minecraft.setScreen(parent);
     }
 
     private void cancel() {
         for (int i = 0; i < SETTINGS.size(); i++) SETTINGS.get(i).set.accept(original[i]);
         LaserExcavatorClientConfig.EMIT_VANILLA_BREAK_EFFECTS.set(originalBreakEffects);
-        LaserExcavatorClientConfig.setTransportRenderMode(originalTransportMode);
         LaserExcavatorClientConfig.RENDER_PRESET.set(originalPreset);
         minecraft.setScreen(parent);
-    }
-
-    private void closeExcavatorMenu() {
-        LaserExcavatorClientConfig.saveRendering();
-        if (parent instanceof ExcavatorRenderSettingsScreen settings) settings.closeExcavatorMenu();
-        else minecraft.setScreen(null);
     }
 
     @Override
     public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
         if (keyCode == 256 || minecraft.options.keyInventory.matches(keyCode, scanCode)) {
-            closeExcavatorMenu();
+            LaserExcavatorClientConfig.saveRendering();
+            if (parent instanceof ExcavatorRenderSettingsScreen settings) settings.closeExcavatorMenu();
+            else minecraft.setScreen(null);
             return true;
         }
         return super.keyPressed(keyCode, scanCode, modifiers);
@@ -218,8 +195,7 @@ public final class ExcavatorRenderAdvancedScreen extends Screen {
         super.renderBackground(graphics, mouseX, mouseY, partialTick);
         int top = 8, bottom = height - 6;
         graphics.fill(0, 0, width, height, 0x33000000);
-        graphics.fill(panelLeft, top, panelLeft + panelWidth, bottom, FRAME);
-        graphics.fill(panelLeft + 1, top + 1, panelLeft + panelWidth - 1, bottom - 1, SCREEN_BG);
+        drawPanel(graphics, panelLeft, top, panelLeft + panelWidth, bottom, 1, SCREEN_BG);
         graphics.fill(panelLeft + 1, top + 1, panelLeft + panelWidth - 1, top + 22, PANEL_HEADER);
         graphics.fill(panelLeft + 7, contentTop, panelLeft + 12 + columnWidth, contentBottom, PANEL_INNER);
         graphics.fill(panelLeft + 14 + columnWidth, contentTop, panelLeft + panelWidth - 7, contentBottom, PANEL_INNER);
@@ -229,32 +205,40 @@ public final class ExcavatorRenderAdvancedScreen extends Screen {
         graphics.enableScissor(panelLeft + 7, contentTop, panelLeft + panelWidth - 7, contentBottom);
         for (int g = 0; g < GROUPS.size(); g++) {
             Group group = GROUPS.get(g);
-            int x = panelLeft + 15 + group.column * (columnWidth + 6), y = groupY[g] - scroll;
-            graphics.pose().pushPose();
-            graphics.pose().translate(x, y, 0);
-            graphics.pose().scale(.85F, .85F, 1);
-            graphics.drawString(font, group.name, 0, 0, ACCENT, false);
-            graphics.pose().popPose();
+            int x = columnX(group.column), y = groupY[g] - scroll;
+            drawScaledString(graphics, font, group.name, x, y, ACCENT, .85F);
             int lineEnd = x + columnWidth - 14;
             graphics.fill(x + (int) (font.width(group.name) * .85F) + 5, y + 3, lineEnd, y + 4, ACCENT_DIM);
         }
         for (int i = 0; i < SETTINGS.size(); i++) {
-            int y = rowY[i] - scroll;
             Setting setting = SETTINGS.get(i);
-            drawImpactBlock(graphics, rowX[i], y + 4, setting.impact);
-            graphics.drawString(font, setting.name, rowX[i] + 9, y + 3, MUTED, false);
-            EditBox box = fields.get(i);
-            if (box.visible) box.render(graphics, mouseX, mouseY, partialTick);
+            int x = rowX[i], y = rowY[i] - scroll;
+            boolean hovered = rowHovered(mouseX, mouseY, i);
+            graphics.fill(x, y + 4, x + 6, y + 10, DIVIDER);
+            graphics.fill(x + 1, y + 5, x + 5, y + 9, setting.impact.color);
+            int color = !setting.enabled() ? BUTTON_DISABLED_TEXT
+                    : setting.type == SettingType.INTEGER || setting.type == SettingType.DOUBLE ? MUTED
+                    : hovered ? TEXT : MUTED;
+            graphics.drawString(font, setting.name, x + 9, y + 3, color, false);
+            switch (setting.type) {
+                case INTEGER, DOUBLE -> {
+                    EditBox box = fields[i];
+                    if (box.visible) box.render(graphics, mouseX, mouseY, partialTick);
+                }
+                case CHECKBOX -> drawCheckbox(graphics, x, y, setting.checked(), hovered);
+                case CHOICE -> drawChoice(graphics, x, y, setting, hovered);
+            }
         }
         graphics.disableScissor();
 
-        boolean[] visible = new boolean[fields.size()];
-        for (int i = 0; i < fields.size(); i++) {
-            visible[i] = fields.get(i).visible;
-            fields.get(i).visible = false;
+        boolean[] visible = new boolean[fields.length];
+        for (int i = 0; i < fields.length; i++) {
+            if (fields[i] == null) continue;
+            visible[i] = fields[i].visible;
+            fields[i].visible = false;
         }
         super.render(graphics, mouseX, mouseY, partialTick);
-        for (int i = 0; i < fields.size(); i++) fields.get(i).visible = visible[i];
+        for (int i = 0; i < fields.length; i++) if (fields[i] != null) fields[i].visible = visible[i];
 
         if (maxScroll > 0) {
             int x = panelLeft + panelWidth - 11, ty = thumbY(), th = thumbHeight();
@@ -267,14 +251,13 @@ public final class ExcavatorRenderAdvancedScreen extends Screen {
         if (hoveredImpact != null) graphics.renderTooltip(font, Component.literal(hoveredImpact.tooltip), mouseX, mouseY);
         else if (hovered != null) graphics.renderTooltip(font, font.split(settingTooltip(hovered), 260), mouseX, mouseY);
         else if (breakEffectsButton.isHovered()) graphics.renderTooltip(font, font.split(Component.literal("Play vanilla block-break sounds and particles locally when excavator removals reach this client."), 260), mouseX, mouseY);
-        else if (transportModeButton.isHovered()) graphics.renderTooltip(font, font.split(Component.literal("Transport rendering mode: Normal uses full LOD visuals, Dots uses the cheapest markers, and Off skips transport decoding and rendering."), 260), mouseX, mouseY);
     }
 
     private Impact hoveredImpact(int mouseX, int mouseY) {
         if (mouseY < contentTop || mouseY >= contentBottom) return null;
         for (int i = 0; i < SETTINGS.size(); i++) {
             int y = rowY[i] - scroll;
-            if (mouseX >= rowX[i] && mouseX < rowX[i] + 6 && mouseY >= y + 4 && mouseY < y + 10)
+            if (inside(mouseX, mouseY, rowX[i], y + 4, 6, 6))
                 return SETTINGS.get(i).impact;
         }
         return null;
@@ -283,19 +266,48 @@ public final class ExcavatorRenderAdvancedScreen extends Screen {
     private Setting hoveredSetting(int mouseX, int mouseY) {
         if (mouseY < contentTop || mouseY >= contentBottom) return null;
         for (int i = 0; i < SETTINGS.size(); i++) {
-            int y = rowY[i] - scroll;
-            if (mouseY < y - 1 || mouseY >= y + 15) continue;
-            int labelX = rowX[i] + 9, labelEnd = labelX + font.width(SETTINGS.get(i).name) + 4;
-            EditBox box = fields.get(i);
-            if (mouseX >= labelX && mouseX < labelEnd || mouseX >= box.getX() - 2 && mouseX < box.getX() + box.getWidth() + 2)
-                return SETTINGS.get(i);
+            Setting setting = SETTINGS.get(i);
+            if (setting.numeric()) {
+                int y = rowY[i] - scroll;
+                if (mouseY < y - 1 || mouseY >= y + 15) continue;
+                int labelX = rowX[i] + 9, labelEnd = labelX + font.width(setting.name) + 4;
+                EditBox box = fields[i];
+                if (mouseX >= labelX && mouseX < labelEnd || mouseX >= box.getX() - 2 && mouseX < box.getX() + box.getWidth() + 2)
+                    return setting;
+            } else if (rowHovered(mouseX, mouseY, i)) return setting;
         }
         return null;
     }
 
+    private boolean rowHovered(double mouseX, double mouseY, int index) {
+        int y = rowY[index] - scroll;
+        return mouseY >= contentTop && mouseY < contentBottom
+                && inside(mouseX, mouseY, rowX[index], y, columnWidth - 12, 15);
+    }
+
+    private void drawCheckbox(GuiGraphics graphics, int x, int y, boolean checked, boolean hovered) {
+        int bx = x + columnWidth - 26, by = y + 2;
+        graphics.fill(bx, by, bx + 12, by + 12, hovered ? ACCENT : DIVIDER);
+        graphics.fill(bx + 1, by + 1, bx + 11, by + 11, PANEL_INNER);
+        if (checked) {
+            for (int i = 0; i < 6; i++) {
+                graphics.fill(bx + 3 + i, by + 3 + i, bx + 4 + i, by + 4 + i, ACCENT);
+                graphics.fill(bx + 8 - i, by + 3 + i, bx + 9 - i, by + 4 + i, ACCENT);
+            }
+        }
+    }
+
+    private void drawChoice(GuiGraphics graphics, int x, int y, Setting setting, boolean hovered) {
+        boolean enabled = setting.enabled();
+        int bx = x + columnWidth - 76;
+        graphics.fill(bx, y, bx + 62, y + 14, enabled && hovered ? ACCENT : DIVIDER);
+        graphics.fill(bx + 1, y + 1, bx + 61, y + 13, enabled ? PANEL_INNER : BUTTON_DISABLED);
+        graphics.drawString(font, setting.options[setting.checked() ? 1 : 0], bx + 5, y + 3, enabled ? TEXT : BUTTON_DISABLED_TEXT, false);
+    }
+
     @Override
     public boolean mouseScrolled(double mouseX, double mouseY, double deltaX, double deltaY) {
-        if (mouseX >= panelLeft + 7 && mouseX < panelLeft + panelWidth - 7 && mouseY >= contentTop && mouseY < contentBottom) {
+        if (inside(mouseX, mouseY, panelLeft + 7, contentTop, panelWidth - 14, contentBottom - contentTop)) {
             setScroll(scroll - (int) Math.round(deltaY * 24));
             return true;
         }
@@ -304,6 +316,18 @@ public final class ExcavatorRenderAdvancedScreen extends Screen {
 
     @Override
     public boolean mouseClicked(double mouseX, double mouseY, int button) {
+
+
+        if (button == 0) {
+            for (int i = 0; i < SETTINGS.size(); i++) {
+                Setting setting = SETTINGS.get(i);
+                if (!setting.numeric() && setting.enabled() && rowHovered(mouseX, mouseY, i)) {
+                    setting.set.accept(setting.checked() ? 0 : 1);
+                    LaserExcavatorClientConfig.RENDER_PRESET.set(RenderPreset.CUSTOM);
+                    return true;
+                }
+            }
+        }
         int x = panelLeft + panelWidth - 13;
         if (button == 0 && maxScroll > 0 && mouseX >= x && mouseX < x + 8 && mouseY >= contentTop && mouseY < contentBottom) {
             int ty = thumbY(), th = thumbHeight();
@@ -320,6 +344,7 @@ public final class ExcavatorRenderAdvancedScreen extends Screen {
 
     @Override
     public boolean mouseDragged(double mouseX, double mouseY, int button, double dragX, double dragY) {
+
         if (draggingScroll && button == 0) {
             scrollFromThumb((int) mouseY - dragOffset);
             return true;
@@ -339,34 +364,34 @@ public final class ExcavatorRenderAdvancedScreen extends Screen {
     private void scrollFromThumb(int y) {
         int range = contentBottom - contentTop - thumbHeight();
         if (range <= 0) setScroll(0);
-        else setScroll(Math.round(maxScroll * ((Math.max(contentTop, Math.min(contentTop + range, y)) - contentTop) / (float) range)));
+        else setScroll(Math.round(maxScroll * ((Math.clamp(y, contentTop, contentTop + range) - contentTop) / (float) range)));
     }
 
     private static Component settingTooltip(Setting setting) {
-        String min = setting.integer ? Integer.toString((int) setting.min) : trim(setting.min);
-        String max = setting.integer ? Integer.toString((int) setting.max) : trim(setting.max);
-        return Component.literal(setting.tooltip + "\nMin: " + min + "   Max: " + max);
+        if (!setting.numeric()) return Component.literal(setting.tooltip);
+        return Component.literal(setting.tooltip + "\nMin: " + trim(setting.min) + "   Max: " + trim(setting.max));
     }
 
     private static String trim(double value) {
         return value == Math.rint(value) ? Long.toString((long) value) : Double.toString(value);
     }
 
-    private static String format(Setting setting) {
-        double value = setting.get.getAsDouble();
-        if (setting.integer) return Integer.toString((int) Math.round(value));
-        String text = Double.toString(value);
-        return text.endsWith(".0") ? text.substring(0, text.length() - 2) : text;
-    }
-
-    private static void drawImpactBlock(GuiGraphics graphics, int x, int y, Impact impact) {
-        graphics.fill(x, y, x + 6, y + 6, DIVIDER);
-        graphics.fill(x + 1, y + 1, x + 5, y + 5, impact.color);
-    }
-
     private static Group group(String name, int column, Setting... settings) { return new Group(name, column, List.of(settings)); }
-    private static Setting ints(String name, String tooltip, Impact impact, ModConfigSpec.IntValue value, double min, double max) { return new Setting(name, tooltip, impact, min, max, true, value::get, v -> value.set((int) Math.round(v))); }
-    private static Setting doubles(String name, String tooltip, Impact impact, ModConfigSpec.DoubleValue value, double min, double max) { return new Setting(name, tooltip, impact, min, max, false, value::get, value::set); }
+    private static Setting ints(String name, String tooltip, Impact impact, ModConfigSpec.IntValue value, double min, double max) {
+        return new Setting(name, tooltip, impact, SettingType.INTEGER, min, max, value::get, v -> value.set((int) Math.round(v)), null, null);
+    }
+    private static Setting doubles(String name, String tooltip, Impact impact, ModConfigSpec.DoubleValue value, double min, double max) {
+        return new Setting(name, tooltip, impact, SettingType.DOUBLE, min, max, value::get, value::set, null, null);
+    }
+    private static Setting checkbox(String name, String tooltip, Impact impact, ModConfigSpec.BooleanValue value) {
+        return new Setting(name, tooltip, impact, SettingType.CHECKBOX, 0, 1, () -> value.get() ? 1 : 0, v -> value.set(v != 0), null, null);
+    }
+    private static Setting choice(String name, String tooltip, Impact impact, ModConfigSpec.BooleanValue value,
+                                  ModConfigSpec.BooleanValue enabled, String offLabel, String onLabel) {
+        return new Setting(name, tooltip, impact, SettingType.CHOICE, 0, 1, () -> value.get() ? 1 : 0,
+                v -> value.set(v != 0), enabled::get, new String[]{offLabel, onLabel});
+    }
+    private enum SettingType { INTEGER, DOUBLE, CHECKBOX, CHOICE }
     private enum Impact {
         NONE("No Impact", 0xFF050607), LOW("Low Impact", GOOD), MEDIUM("Medium Impact", WARNING), HIGH("High Impact", ERROR);
 
@@ -379,5 +404,10 @@ public final class ExcavatorRenderAdvancedScreen extends Screen {
         }
     }
     private record Group(String name, int column, List<Setting> settings) {}
-    private record Setting(String name, String tooltip, Impact impact, double min, double max, boolean integer, DoubleSupplier get, DoubleConsumer set) {}
+    private record Setting(String name, String tooltip, Impact impact, SettingType type, double min, double max,
+                           DoubleSupplier get, DoubleConsumer set, BooleanSupplier active, String[] options) {
+        boolean numeric() { return type == SettingType.INTEGER || type == SettingType.DOUBLE; }
+        boolean checked() { return get.getAsDouble() != 0; }
+        boolean enabled() { return active == null || active.getAsBoolean(); }
+    }
 }

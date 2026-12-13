@@ -21,15 +21,19 @@ public final class LaserExcavatorClientConfig {
         public String label() { return label; }
     }
 
+    public enum RenderBackend { LEGACY, GPU, GPU_V2, GPU_V3, GPU_V4 }
+
     public enum TransportDebugMode { NORMAL, DISABLED, PROCESS_ONLY, MARKERS_ONLY }
-    public enum BlockUpdateDebugMode { NORMAL, NO_REMESH, NO_BLOCK_SYNC }
+    public enum BlockUpdateDebugMode { NORMAL, DIRECT_LIGHT, NO_REMESH, NO_LIGHT, NO_BLOCK_SYNC }
     public enum RenderingDebugMode { NORMAL, ALL_DISABLED }
 
     public static final ModConfigSpec SPEC;
 
     public static final ModConfigSpec.EnumValue<RenderPreset> RENDER_PRESET;
+    public static final ModConfigSpec.EnumValue<RenderBackend> RENDER_BACKEND;
     public static final ModConfigSpec.IntValue LASER_VISUAL_DURATION_TICKS;
     public static final ModConfigSpec.BooleanValue EMIT_VANILLA_BREAK_EFFECTS;
+    public static final ModConfigSpec.BooleanValue LASERS_ENABLED;
     public static final ModConfigSpec.BooleanValue TRANSPORTS_ENABLED;
     public static final ModConfigSpec.BooleanValue TRANSPORT_MARKERS_ONLY;
     public static final ModConfigSpec.IntValue MAX_LASERS_PER_EXCAVATOR;
@@ -70,10 +74,12 @@ public final class LaserExcavatorClientConfig {
                 " These values are chosen independently by each client and are never synchronized from a server."
         ).push("rendering");
         RENDER_PRESET = builder.defineEnum("preset", RenderPreset.NORMAL);
+        RENDER_BACKEND = builder.defineEnum("backend", RenderBackend.LEGACY);
         LASER_VISUAL_DURATION_TICKS = builder.comment(" Cosmetic excavation-laser lifetime in ticks. This does not change mining speed or FE use.")
                 .defineInRange("laserVisualDurationTicks", 20, 1, 200);
         EMIT_VANILLA_BREAK_EFFECTS = builder.comment(" Play vanilla block-break sounds and particles locally when excavator block removals reach this client.")
                 .define("emitVanillaBreakEffects", false);
+        LASERS_ENABLED = builder.define("lasersEnabled", true);
         TRANSPORTS_ENABLED = builder.comment(" Render transported block/item visuals. Disabling this skips client transport packet decoding and visuals.")
                 .define("transportsEnabled", true);
         TRANSPORT_MARKERS_ONLY = builder.comment(
@@ -197,6 +203,19 @@ public final class LaserExcavatorClientConfig {
 
     private LaserExcavatorClientConfig() {}
 
+    public static RenderBackend requestedRenderBackend() { return RENDER_BACKEND.get(); }
+    public static boolean isGpuBackend() { return activeRenderBackend() == RenderBackend.GPU; }
+    public static boolean isRenderBackendAvailable(RenderBackend backend) {
+        return backend == RenderBackend.LEGACY || de.balto.laserexcavator.block.renderer.ExcavatorGpuBackend.available();
+    }
+    public static RenderBackend activeRenderBackend() {
+        return requestedRenderBackend() != RenderBackend.LEGACY && isRenderBackendAvailable(RenderBackend.GPU)
+                ? RenderBackend.GPU : RenderBackend.LEGACY;
+    }
+    public static void setRenderBackend(RenderBackend backend) {
+        if (isRenderBackendAvailable(backend)) RENDER_BACKEND.set(backend == RenderBackend.LEGACY ? RenderBackend.LEGACY : RenderBackend.GPU);
+    }
+
     public static RenderPreset renderPreset() { return RENDER_PRESET.get(); }
 
     public static void applyRenderPreset(RenderPreset preset) {
@@ -217,6 +236,7 @@ public final class LaserExcavatorClientConfig {
     private static void resetPresetValues() {
         LASER_VISUAL_DURATION_TICKS.set(20);
         EMIT_VANILLA_BREAK_EFFECTS.set(false);
+        LASERS_ENABLED.set(true);
         TRANSPORTS_ENABLED.set(true);
         TRANSPORT_MARKERS_ONLY.set(false);
         MIN_TRANSPORT_BLOCK_LIGHT.set(8);

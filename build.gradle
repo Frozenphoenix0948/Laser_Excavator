@@ -147,6 +147,12 @@ dependencies {
 
     compileOnly "curse.maven:dynamictrees-252818:8227322"
 
+    compileOnly "curse.maven:applied-energistics-2-223794:8992605"
+    //localRuntime "curse.maven:applied-energistics-2-223794:8992605"
+
+    compileOnly "curse.maven:refined-storage-243076:8211701"
+    //localRuntime "curse.maven:refined-storage-243076:8211701"
+
     // Example project dependency using a sister or child project:
     // implementation project(":myproject")
 

@@ -3,11 +3,14 @@ package de.balto.laserexcavator.screen;
 import de.balto.laserexcavator.block.ModBlocks;
 import de.balto.laserexcavator.block.blockentities.ExcavatorBlockEntity;
 import de.balto.laserexcavator.block.excavator.ExcavatorScanState;
+import de.balto.laserexcavator.block.excavator.ExcavatorExcavationPattern;
 import de.balto.laserexcavator.block.excavator.ExcavatorRunningLimits;
 import de.balto.laserexcavator.config.LaserExcavatorConfig;
 import de.balto.laserexcavator.item.upgrade.ExcavatorUpgradeType;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.Items;
 import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.network.chat.Component;
 import net.minecraft.util.Mth;
@@ -27,11 +30,6 @@ import net.minecraft.world.level.block.Blocks;
 import net.neoforged.neoforge.items.ItemStackHandler;
 import net.neoforged.neoforge.items.SlotItemHandler;
 import org.jetbrains.annotations.Nullable;
-
-/**
- * This class contains the general menu of the Mod and takes care
- * of the UI functionality
- */
 
 public class ExcavatorMenu extends AbstractContainerMenu {
     public static final int DATA_WIDTH = 0;
@@ -56,19 +54,28 @@ public class ExcavatorMenu extends AbstractContainerMenu {
     public static final int DATA_FILTER_WHITELIST = DATA_OVERHEATING + 1;
     public static final int DATA_SOLAR_STATUS = DATA_FILTER_WHITELIST + 1;
     public static final int DATA_FILTER_SKIPPING = DATA_SOLAR_STATUS + 1;
-    public static final int DATA_COUNT = DATA_FILTER_SKIPPING + 1;
+    public static final int DATA_EXCAVATION_PATTERN = DATA_FILTER_SKIPPING + 1;
+    public static final int DATA_NETWORK_ACTIVE = DATA_EXCAVATION_PATTERN + 1;
+    public static final int DATA_NETWORK_FUEL_START = DATA_NETWORK_ACTIVE + 1;
+    public static final int DATA_NETWORK_FUEL_TARGET = DATA_NETWORK_FUEL_START + 3;
+    public static final int DATA_ENERGY_LIMIT_PERCENT = DATA_NETWORK_FUEL_TARGET + 1;
+    public static final int DATA_COUNT = DATA_ENERGY_LIMIT_PERCENT + 1;
 
     private static final int SLOT_STEP = 17;
 
     public static final int BUTTON_START_SCAN = 12;
     public static final int BUTTON_TOGGLE_EXCAVATION = 13;
     public static final int BUTTON_TOGGLE_FILTER_MODE = 14;
+    public static final int BUTTON_TOGGLE_EXCAVATION_PATTERN = 15;
 
     public static final int BUTTON_SET_WIDTH_BASE = 1000;
     public static final int BUTTON_SET_HEIGHT_BASE = 2000;
     public static final int BUTTON_SET_LENGTH_BASE = 3000;
     public static final int BUTTON_FILTER_SLOT_BASE = 4000;
 
+    private static final int BUTTON_ENERGY_LIMIT_MARKER = 0x40000000;
+    private static final int BUTTON_NETWORK_FUEL_MARKER = 0x60000000;
+    private static final int BUTTON_NETWORK_FUEL_TARGET_MARKER = 0x70000000;
     private static final int BUTTON_FILTER_DIRECT_MARKER = 0x50000000;
     private static final int BUTTON_FILTER_DIRECT_MASK = 0xF0000000;
     private static final int BUTTON_FILTER_DIRECT_SLOT_SHIFT = 24;
@@ -199,6 +206,8 @@ public class ExcavatorMenu extends AbstractContainerMenu {
             for (int col = 0; col < ExcavatorBlockEntity.OUTPUT_COLUMNS; col++) {
                 int slot = col + row * ExcavatorBlockEntity.OUTPUT_COLUMNS;
                 addSlot(new SlotItemHandler(handler, slot, startX + col * SLOT_STEP, startY + row * SLOT_STEP) {
+                    @Override public boolean isActive() { return !hasNetworkStorage(); }
+                    @Override public boolean mayPickup(Player player) { return !hasNetworkStorage(); }
                     @Override
                     public boolean mayPlace(ItemStack stack) {
                         return false;
@@ -251,7 +260,6 @@ public class ExcavatorMenu extends AbstractContainerMenu {
         for (int slot = 0; slot < upgradeSlotCount; slot++) {
             if (slot == targetSlot) continue;
             int menuSlot = upgradeSlotStart + slot;
-            if (menuSlot >= slots.size()) continue;
             ExcavatorUpgradeType installed = ExcavatorBlockEntity.getUpgradeType(slots.get(menuSlot).getItem());
             if (installed == type || ExcavatorBlockEntity.upgradesConflict(type, installed)) return false;
         }
@@ -349,7 +357,9 @@ public class ExcavatorMenu extends AbstractContainerMenu {
     public int getFilterCapacity() { return Mth.clamp(data.get(DATA_FILTER_CAPACITY), 0, ExcavatorBlockEntity.MAX_FILTER_SLOTS); }
     public boolean isFilterWhitelist() { return data.get(DATA_FILTER_WHITELIST) != 0; }
     public int getSolarStatus() { return data.get(DATA_SOLAR_STATUS); }
-    public boolean isSkippingFilteredBlocks() { return data.get(DATA_FILTER_SKIPPING) != 0; }
+    public ExcavatorExcavationPattern getExcavationPattern() {
+        return ExcavatorExcavationPattern.byId(data.get(DATA_EXCAVATION_PATTERN));
+    }
     public boolean areRunningLimitsEnabled() { return limitInfo[0] != 0; }
     public int getRunningLimitActive(int tier) { return limitInfo[1 + tier]; }
     public int getRunningLimitAllowed(int tier) { return limitInfo[7 + tier]; }
@@ -419,7 +429,6 @@ public class ExcavatorMenu extends AbstractContainerMenu {
             ExcavatorUpgradeType installed = ExcavatorBlockEntity.getUpgradeType(
                     slots.get(upgradeSlotStart + slot).getItem()
             );
-            if (installed == null) continue;
             if (installed == type) {
                 return Component.literal("Only one " + upgradeTypeName(type) + " upgrade can be installed.");
             }
@@ -445,6 +454,7 @@ public class ExcavatorMenu extends AbstractContainerMenu {
             case ENERGY_EFFICIENCY -> "Energy Efficiency";
             case NETHER_COOLING -> "Nether Cooling";
             case SOLAR -> "Solar";
+            case STORAGE_NETWORK -> "Storage Network";
         };
     }
 
@@ -459,6 +469,26 @@ public class ExcavatorMenu extends AbstractContainerMenu {
             case DATA_LENGTH -> BUTTON_SET_LENGTH_BASE + Math.max(0, value);
             default -> throw new IllegalArgumentException("Unsupported selection index: " + dataIndex);
         };
+    }
+
+    public boolean hasNetworkStorage() { return data.get(DATA_NETWORK_ACTIVE) != 0; }
+    public int networkUpgradeSlot() {
+        for (int i = 0; i < upgradeSlotCount; i++)
+            if (ExcavatorBlockEntity.getUpgradeType(slots.get(upgradeSlotStart + i).getItem()) == ExcavatorUpgradeType.STORAGE_NETWORK) return i;
+        return -1;
+    }
+    public int getEnergyLimitPercent() { return Mth.clamp(data.get(DATA_ENERGY_LIMIT_PERCENT), 0, 100); }
+    public static int encodeEnergyLimitButton(int percent) { return BUTTON_ENERGY_LIMIT_MARKER | Mth.clamp(percent, 0, 100); }
+    public int networkFuelTarget() { return data.get(DATA_NETWORK_FUEL_TARGET); }
+    public static int encodeNetworkFuelTargetButton(int target) { return BUTTON_NETWORK_FUEL_TARGET_MARKER | Math.max(0, Math.min(64, target)); }
+    public ItemStack networkFuel(int index) {
+        if (index < 0 || index >= 3) return ItemStack.EMPTY;
+        Item item = BuiltInRegistries.ITEM.byId(data.get(DATA_NETWORK_FUEL_START + index));
+        return item == Items.AIR ? ItemStack.EMPTY : item.getDefaultInstance();
+    }
+    public static int encodeNetworkFuelButton(int index, ItemStack stack) {
+        int id = stack.isEmpty() ? 0 : BuiltInRegistries.ITEM.getId(stack.getItem()) + 1;
+        return BUTTON_NETWORK_FUEL_MARKER | (index << 24) | id;
     }
 
     public static int encodeFilterBlockButton(int filterSlot, @Nullable Block block) {
@@ -482,6 +512,18 @@ public class ExcavatorMenu extends AbstractContainerMenu {
 
     @Override
     public boolean clickMenuButton(Player player, int id) {
+        if ((id & BUTTON_FILTER_DIRECT_MASK) == BUTTON_ENERGY_LIMIT_MARKER) {
+            return blockEntity != null && blockEntity.setEnergyLimitPercent(id & 0x00FFFFFF);
+        }
+        if ((id & BUTTON_FILTER_DIRECT_MASK) == BUTTON_NETWORK_FUEL_TARGET_MARKER) {
+            return blockEntity != null && hasNetworkStorage() && blockEntity.setNetworkFuelTarget(id & 0x00FFFFFF);
+        }
+        if ((id & BUTTON_FILTER_DIRECT_MASK) == BUTTON_NETWORK_FUEL_MARKER) {
+            int index = (id >>> 24) & 3;
+            int itemId = id & 0x00FFFFFF;
+            if (index >= 3 || !hasNetworkStorage() || blockEntity == null) return false;
+            return blockEntity.setNetworkFuel(index, itemId == 0 ? Items.AIR : BuiltInRegistries.ITEM.byId(itemId - 1));
+        }
         if ((id & BUTTON_FILTER_DIRECT_MASK) == BUTTON_FILTER_DIRECT_MARKER) {
             int filterSlot = (id >>> BUTTON_FILTER_DIRECT_SLOT_SHIFT) & 0x0F;
             int encodedBlock = id & BUTTON_FILTER_DIRECT_BLOCK_MASK;
@@ -508,8 +550,20 @@ public class ExcavatorMenu extends AbstractContainerMenu {
             case BUTTON_START_SCAN -> startScan(player);
             case BUTTON_TOGGLE_EXCAVATION -> toggleExcavation(player);
             case BUTTON_TOGGLE_FILTER_MODE -> toggleFilterMode(player);
+            case BUTTON_TOGGLE_EXCAVATION_PATTERN -> toggleExcavationPattern(player);
             default -> false;
         };
+    }
+
+    private boolean toggleExcavationPattern(Player player) {
+        if (isUpgradeConfigurationLocked()) return false;
+        ExcavatorExcavationPattern next = getExcavationPattern() == ExcavatorExcavationPattern.RANDOM
+                ? ExcavatorExcavationPattern.LAYERS : ExcavatorExcavationPattern.RANDOM;
+        if (player.level().isClientSide) {
+            data.set(DATA_EXCAVATION_PATTERN, next.id());
+            return true;
+        }
+        return blockEntity != null && blockEntity.setExcavationPattern(next);
     }
 
     private boolean toggleFilterMode(Player player) {
@@ -552,15 +606,7 @@ public class ExcavatorMenu extends AbstractContainerMenu {
     }
 
     private boolean startScan(Player player) {
-        ExcavatorScanState state = getScanState();
-        if (isOverheating()) return false;
-        if (state == ExcavatorScanState.SCANNING
-                || state == ExcavatorScanState.EXCAVATING
-                || state == ExcavatorScanState.STORAGE_FULL
-                || getPendingItemCount() > 0) {
-            return false;
-        }
-
+        if (isOverheating() || isUpgradeConfigurationLocked()) return false;
         if (player.level().isClientSide) {
             data.set(DATA_STATE, ExcavatorScanState.SCANNING.id());
             data.set(DATA_SCAN_INDEX, 0);
@@ -603,14 +649,7 @@ public class ExcavatorMenu extends AbstractContainerMenu {
     }
 
     private boolean setSelection(int index, int requested) {
-        ExcavatorScanState state = getScanState();
-        if (state == ExcavatorScanState.SCANNING
-                || state == ExcavatorScanState.EXCAVATING
-                || state == ExcavatorScanState.STORAGE_FULL
-                || getPendingItemCount() > 0) {
-            return false;
-        }
-
+        if (isUpgradeConfigurationLocked()) return false;
         int max = (index == DATA_WIDTH || index == DATA_LENGTH)
                 ? getMaxAreaSize()
                 : LaserExcavatorConfig.MAX_VERTICAL_SIZE.get();
@@ -643,19 +682,9 @@ public class ExcavatorMenu extends AbstractContainerMenu {
         ItemStack source = slot.getItem();
         ItemStack copy = source.copy();
 
-        if (index >= OUTPUT_SLOT_START && index < OUTPUT_SLOT_END) {
-            if (!moveItemStackTo(source, playerInvStart, hotbarEnd, true)) {
-                return ItemStack.EMPTY;
-            }
-        } else if (fuelSlotEnabled && index == fuelSlotIndex) {
-            if (!moveItemStackTo(source, playerInvStart, hotbarEnd, true)) {
-                return ItemStack.EMPTY;
-            }
-        } else if (index >= upgradeSlotStart && index < upgradeSlotEnd) {
-            if (!isUpgradeChangeAllowed(source)) return ItemStack.EMPTY;
-            if (!moveItemStackTo(source, playerInvStart, hotbarEnd, true)) {
-                return ItemStack.EMPTY;
-            }
+        if (index >= OUTPUT_SLOT_START && index < playerInvStart) {
+            if (index >= upgradeSlotStart && !isUpgradeChangeAllowed(source)) return ItemStack.EMPTY;
+            if (!moveItemStackTo(source, playerInvStart, hotbarEnd, true)) return ItemStack.EMPTY;
         } else if (index >= playerInvStart && index < hotbarEnd) {
             if (ExcavatorBlockEntity.isExcavatorUpgrade(source)) {
                 if (!isUpgradeChangeAllowed(source)
@@ -682,5 +711,4 @@ public class ExcavatorMenu extends AbstractContainerMenu {
         slot.onTake(player, source);
         return copy;
     }
-
 }

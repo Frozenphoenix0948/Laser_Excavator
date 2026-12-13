@@ -15,10 +15,12 @@ import net.neoforged.neoforge.items.IItemHandler;
 public final class ExcavatorAutomationItemHandler implements IItemHandler {
     private final IItemHandler output;
     private final IItemHandler fuel;
+    private final java.util.function.BooleanSupplier outputEnabled;
 
-    public ExcavatorAutomationItemHandler(IItemHandler output, IItemHandler fuel) {
+    public ExcavatorAutomationItemHandler(IItemHandler output, IItemHandler fuel, java.util.function.BooleanSupplier outputEnabled) {
         this.output = output;
         this.fuel = fuel;
+        this.outputEnabled = outputEnabled;
     }
 
     @Override
@@ -29,7 +31,7 @@ public final class ExcavatorAutomationItemHandler implements IItemHandler {
     @Override
     public ItemStack getStackInSlot(int slot) {
         if (isOutputSlot(slot)) {
-            return output.getStackInSlot(slot);
+            return outputEnabled.getAsBoolean() ? output.getStackInSlot(slot) : ItemStack.EMPTY;
         }
         int fuelSlot = toFuelSlot(slot);
         return fuelSlot >= 0 ? fuel.getStackInSlot(fuelSlot) : ItemStack.EMPTY;
@@ -51,7 +53,7 @@ public final class ExcavatorAutomationItemHandler implements IItemHandler {
     public ItemStack extractItem(int slot, int amount, boolean simulate) {
         long profile = ExcavatorProfiler.begin(ExcavatorProfiler.Section.EXTERNAL_ITEM_HANDLER);
         try {
-            return isOutputSlot(slot) ? output.extractItem(slot, amount, simulate) : ItemStack.EMPTY;
+            return isOutputSlot(slot) && outputEnabled.getAsBoolean() ? output.extractItem(slot, amount, simulate) : ItemStack.EMPTY;
         } finally {
             ExcavatorProfiler.end(ExcavatorProfiler.Section.EXTERNAL_ITEM_HANDLER, profile);
         }

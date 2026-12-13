@@ -2,6 +2,13 @@
   "required": true,
   "package": "de.balto.laserexcavator.mixin",
   "compatibilityLevel": "JAVA_21",
-  "mixins": ["ExcavatorWaterFreezeMixin"],
-  "injectors": {"defaultRequire": 1}
+  "mixins": [
+    "ExcavatorWaterFreezeMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  },
+  "client": [
+    "ExcavatorClientLightEngineMixin"
+  ]
 }

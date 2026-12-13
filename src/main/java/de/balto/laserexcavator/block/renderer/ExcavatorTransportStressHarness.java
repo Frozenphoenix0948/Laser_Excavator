@@ -141,6 +141,15 @@ public final class ExcavatorTransportStressHarness {
             ExcavatorClientVisuals.VisualSet visuals = lane.visuals;
             if (visuals.transports().isEmpty()) continue;
 
+            if (LaserExcavatorClientConfig.isGpuBackend()) {
+                try {
+                    ExcavatorGpuTransportRenderer.trackSynthetic(lane.fakeBlockEntity, visuals, level, partialTick);
+                    continue;
+                } catch (RuntimeException e) {
+                    ExcavatorGpuBackend.disable(e);
+                }
+            }
+
             poseStack.pushPose();
             poseStack.translate(
                     lane.anchor.getX() - camera.x,
@@ -290,6 +299,7 @@ public final class ExcavatorTransportStressHarness {
         for (Lane lane : LANES) {
             ExcavatorClientVisuals.clearSyntheticVisualSet(lane.visuals);
             RENDERER.clearStressTestState(lane.fakeBlockEntity);
+            ExcavatorGpuTransportRenderer.untrack(lane.anchor);
         }
         laneCursor = 0;
     }
@@ -299,6 +309,7 @@ public final class ExcavatorTransportStressHarness {
             for (Lane lane : LANES) {
                 ExcavatorClientVisuals.clearSyntheticVisualSet(lane.visuals);
                 RENDERER.clearStressTestState(lane.fakeBlockEntity);
+            ExcavatorGpuTransportRenderer.untrack(lane.anchor);
             }
         }
         LANES.clear();
